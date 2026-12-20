@@ -70,6 +70,11 @@ class LearnerConfig:
   lr_decay: LRDecayConfig = dataclasses.field(default_factory=LRDecayConfig)
   weight_decay: float = 0
   nesterov_momentum: bool = False
+  # Linear warmup from 0 over this many steps (0 disables); applied before
+  # the (optional) cosine decay.
+  lr_warmup_steps: float = 0
+  # Global-norm gradient clipping (0 disables).
+  max_grad_norm: float = 0
   use_shard_map: bool = True
   combined: bool = False
   explicit_pmean: bool = False
@@ -86,6 +91,37 @@ class LearnerConfig:
     if not self.awr.enabled:
       return None
     return rl_lib.discount_from_halflife(self.reward_halflife)
+
+
+def make_lr_schedule(config: 'LearnerConfig'):
+  """Constant or cosine-decayed learning rate with optional linear warmup."""
+  warmup = int(config.lr_warmup_steps)
+  if config.lr_decay.steps is None:
+    if warmup == 0:
+      return config.learning_rate
+    return optax.join_schedules(
+        [optax.linear_schedule(0.0, config.learning_rate, warmup),
+         optax.constant_schedule(config.learning_rate)], [warmup])
+  if warmup == 0:
+    return optax.cosine_decay_schedule(
+        init_value=config.learning_rate,
+        decay_steps=int(config.lr_decay.steps),
+        alpha=config.lr_decay.alpha)
+  return optax.warmup_cosine_decay_schedule(
+      init_value=0.0, peak_value=config.learning_rate,
+      warmup_steps=warmup, decay_steps=int(config.lr_decay.steps),
+      end_value=config.learning_rate * config.lr_decay.alpha)
+
+
+def make_optimizer(config: 'LearnerConfig') -> optax.GradientTransformation:
+  """AdamW on the configured schedule, with optional global-norm clipping."""
+  tx = optax.adamw(
+      make_lr_schedule(config),
+      weight_decay=config.weight_decay,
+      nesterov=config.nesterov_momentum)
+  if config.max_grad_norm > 0:
+    tx = optax.chain(optax.clip_by_global_norm(config.max_grad_norm), tx)
+  return tx
 
 # TODO: move to jax_utils
 P = tp.ParamSpec('P')
@@ -342,22 +378,8 @@ class PolicyLearner(nnx.Module):
       logging.info('Enabling remat for policy')
       self.policy.enable_remat()
 
-    if config.lr_decay.steps is None:
-      schedule = config.learning_rate
-    else:
-      schedule = optax.cosine_decay_schedule(
-          init_value=config.learning_rate,
-          decay_steps=int(config.lr_decay.steps),
-          alpha=config.lr_decay.alpha,
-      )
-
     self.policy_optimizer = nnx.Optimizer(
-        policy,
-        optax.adamw(
-            schedule,
-            weight_decay=config.weight_decay,
-            nesterov=config.nesterov_momentum),
-        wrt=nnx.Param)
+        policy, make_optimizer(config), wrt=nnx.Param)
 
     awr = config.awr
     if awr.enabled:

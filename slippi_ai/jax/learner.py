@@ -16,6 +16,7 @@ from slippi_ai.jax.networks import RecurrentState
 from slippi_ai.jax import rl_lib, value_function as vf_lib
 from slippi_ai.jax import jax_utils
 from slippi_ai.jax.jax_utils import swap_axes
+from slippi_ai.jax import policy_learner
 from slippi_ai.jax.policy_learner import (
     AWRConfig, LRDecayConfig, LearnerConfig as PolicyLearnerConfig,
     jit_method, Metrics, _policy_loss_fn, awr_weights,
@@ -149,22 +150,8 @@ class Learner(nnx.Module):
     self.compile = compile
     self.config = config
 
-    if config.lr_decay.steps is None:
-      schedule = config.learning_rate
-    else:
-      schedule = optax.cosine_decay_schedule(
-          init_value=config.learning_rate,
-          decay_steps=int(config.lr_decay.steps),
-          alpha=config.lr_decay.alpha,
-      )
-
     self.policy_optimizer = nnx.Optimizer(
-        policy,
-        optax.adamw(
-            schedule,
-            weight_decay=config.weight_decay,
-            nesterov=config.nesterov_momentum),
-        wrt=nnx.Param)
+        policy, policy_learner.make_optimizer(config), wrt=nnx.Param)
 
     self.value_optimizer = nnx.Optimizer(
         self.value_function, optax.adamw(config.learning_rate), wrt=nnx.Param)

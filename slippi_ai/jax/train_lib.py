@@ -194,8 +194,10 @@ def train(config: Config):
 
 
 def _train(config: Config, exit_stack: contextlib.ExitStack):
-  # Giving XLA all available memory avoids fragmentation issues
-  os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = '1'
+  # Giving XLA all available memory avoids fragmentation issues. Only a
+  # default: under WSL2 a full preallocation leaves no headroom and any other
+  # GPU client pushes the card into paging, so the launcher may set less.
+  os.environ.setdefault('XLA_PYTHON_CLIENT_MEM_FRACTION', '1')
 
   if config.runtime.profile_server_port is not None:
     jax.profiler.start_server(config.runtime.profile_server_port)
@@ -402,7 +404,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     logging.info('GPU memory usage not available (pynvml not installed)')
 
   # TODO: use orbax instead?
-  def save(eval_loss=None):
+  def save(eval_loss=None, path=pickle_path):
     nonlocal best_eval_loss
     # Local Save
     state = jax_utils.get_module_state(learner)
@@ -425,8 +427,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     )
     pickled_state = pickle.dumps(combined)
 
-    logging.info('saving state to %s', pickle_path)
-    with open(pickle_path, 'wb') as f:
+    logging.info('saving state to %s', path)
+    with open(path, 'wb') as f:
       f.write(pickled_state)
 
   if restored:
@@ -445,6 +447,11 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
   @utils.periodically(runtime.log_interval)
   def maybe_log(train_stats: dict):
     """Do a test step, then log both train and test stats."""
+    # Train steps are dispatched asynchronously. Wait for the one in flight
+    # before starting the test step; otherwise both executables' temp arenas
+    # are live at once, which ran the GPU out of memory for a core whose train
+    # step (17.6 GiB) fits whenever the two run back to back.
+    jax.block_until_ready(train_stats)
     test_stats, _ = test_manager.step()
 
     elapsed_time = log_tracker.update(time.time())
@@ -660,3 +667,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
 
   if config.runtime.profile_trace_dir is not None:
     jax.profiler.stop_trace()
+
+  # latest.pkl is only written at a best eval, and evals are noisy, so it can
+  # predate the end of the run. Keep the end-of-run weights separately (the
+  # restore logic never reads this file).
+  save(path=os.path.join(expt_dir, 'final.pkl'))
