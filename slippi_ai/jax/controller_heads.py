@@ -422,8 +422,13 @@ class ResidualAutoRegressiveComponent(nnx.Module):
       embedder: embed.Embedding,
       residual_size: int,
       depth: int = 0,
+      calibrate_changes: bool = False,
   ):
     self.embedder = embedder
+    if calibrate_changes and (not isinstance(embedder, embed.OneHotEmbedding)
+                              or embedder.distribution_size() < 2):
+      raise ValueError('Change calibration requires a categorical controller component.')
+    self.change_log_scale = nnx.Param(jnp.zeros((), jnp.float32)) if calibrate_changes else None
 
     # Build encoder MLP
     self._encoder = jax_utils.MLP(
@@ -441,6 +446,21 @@ class ResidualAutoRegressiveComponent(nnx.Module):
         kernel_init=nnx.initializers.zeros_init(),
         rngs=rngs)
 
+  def _logits(self, residual: Array, prev_raw: Array) -> Array:
+    previous = self.embedder(prev_raw).astype(residual.dtype)
+    logits = self._encoder(jnp.concatenate([residual, previous], axis=-1))
+    if self.change_log_scale is None:
+      return logits
+    # Alter only the relative odds of the alternatives. Moving the previous
+    # action's logit by the change in their log partition preserves its odds
+    # against all alternatives combined, for each autoregressive context.
+    logits = logits.astype(jnp.float32)
+    scaled = logits * jnp.exp(self.change_log_scale[...].astype(jnp.float32))
+    alternatives = jnp.arange(logits.shape[-1]) != prev_raw[..., None]
+    def other_partition(z):
+      return jax.scipy.special.logsumexp(z, where=alternatives, axis=-1, keepdims=True)
+    return jnp.where(alternatives, scaled, logits + (other_partition(scaled) - other_partition(logits)))
+
   def sample(
       self,
       rng: jax.Array,
@@ -448,11 +468,7 @@ class ResidualAutoRegressiveComponent(nnx.Module):
       prev_raw: Array,
       **kwargs,
   ) -> tp.Tuple[Array, SampleOutputs]:
-    # Directly connect from the same component at time t-1
-    prev_embedding = self.embedder(prev_raw).astype(residual.dtype)
-    input_ = jnp.concatenate([residual, prev_embedding], axis=-1)
-    # Project down to the size desired by the component
-    logits = self._encoder(input_)
+    logits = self._logits(residual, prev_raw)
     # Sample the component
     sample = self.embedder.sample(rng, logits, **kwargs)
     # Condition future components on the current sample
@@ -466,11 +482,7 @@ class ResidualAutoRegressiveComponent(nnx.Module):
       prev_raw: Array,
       target_raw: Array,
   ) -> tp.Tuple[Array, DistanceOutputs]:
-    # Directly connect from the same component at time t-1
-    prev_embedding = self.embedder(prev_raw).astype(residual.dtype)
-    input_ = jnp.concatenate([residual, prev_embedding], axis=-1)
-    # Project down to the size desired by the component
-    logits = self._encoder(input_)
+    logits = self._logits(residual, prev_raw)
     # Compute the distance between prediction and target
     distance = self.embedder.distance(logits, target_raw)
     # Auto-regress using the target (aka teacher forcing)
@@ -496,6 +508,7 @@ class ResidualAutoRegressive(ControllerHead[ControllerType]):
         residual_size=128,
         component_depth=0,
         remat=False,
+        calibrate_changes=False,
     )
 
   def __init__(
@@ -507,6 +520,7 @@ class ResidualAutoRegressive(ControllerHead[ControllerType]):
       residual_size: int,
       component_depth: int,
       remat: bool = False,
+      calibrate_changes: bool = False,
   ):
     del frame_skip
     self.embed_controller = embed_controller
@@ -519,7 +533,8 @@ class ResidualAutoRegressive(ControllerHead[ControllerType]):
     self.res_blocks = nnx.List([
         ResidualAutoRegressiveComponent(
             rngs, e,
-            residual_size=residual_size, depth=component_depth)
+            residual_size=residual_size, depth=component_depth,
+            calibrate_changes=calibrate_changes)
         for e in self.embed_flat
     ])
 
