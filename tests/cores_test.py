@@ -14,6 +14,15 @@ def _reference_scan(net, inputs, reset, state):
   return outputs, final
 
 
+def test_value_blocks_cover_the_full_head():
+  from slippi_ai.jax import pallas_utils
+  for width, block in [(8, 8), (16, 16), (24, 8), (32, 32), (48, 16), (64, 32)]:
+    assert pallas_utils.value_block(width, 32) == block
+
+
+# Avoid TF32 rounding differences between batched and per-frame projections
+# when comparing the recurrence algorithms at float32 tolerances.
+@jax.default_matmul_precision('highest')
 def _check(net, T=19, B=3, D=16, seed=0):
   key = jax.random.PRNGKey(seed)
   k1, k2 = jax.random.split(key)
@@ -22,7 +31,6 @@ def _check(net, T=19, B=3, D=16, seed=0):
   reset = reset.at[0].set(True)
   state0 = net.initial_state(B, nnx.Rngs(0))
   # Warm the state with a few steps so the carried state is non-trivial.
-  warm, _ = networks.Network.scan(net, x[:5], jnp.zeros((5, B), bool), state0)
   _, state = _reference_scan(net, x[:5], jnp.zeros((5, B), bool), state0)
   y_chunk, s_chunk = net.unroll(x, reset, state)
   y_ref, s_ref = _reference_scan(net, x, reset, state)

@@ -31,3 +31,10 @@ def match_vma(x: jax.Array, ref: jax.Array) -> jax.Array:
   ref (the activations) so every operand of a kernel has the same type."""
   varying = tuple(sorted(jax.typeof(ref).mat.varying - jax.typeof(x).mat.varying))
   return jax.lax.pcast(x, varying, to='varying') if varying else x
+
+
+def value_block(width: int, limit: int) -> int:
+  """Largest power-of-two tile up to limit that covers width without a tail."""
+  if width <= 0 or limit <= 0:
+    raise ValueError('Value widths and block sizes must be positive')
+  return min(width & -width, 1 << (limit.bit_length() - 1))

@@ -44,6 +44,7 @@ import functools
 import os
 
 import jax
+from slippi_ai.jax import pallas_utils
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
@@ -57,8 +58,7 @@ NUM_WARPS = int(os.environ.get('GDR2_PALLAS_WARPS', 2))
 
 
 def _choose_vb(V: int) -> int:
-  vb = min(VB_DEFAULT, V)
-  return vb if V % vb == 0 else V
+  return pallas_utils.value_block(V, VB_DEFAULT)
 
 
 def _fwd_kernel(x_ref, k_ref, e_ref, z_ref, a_ref, s0_ref,

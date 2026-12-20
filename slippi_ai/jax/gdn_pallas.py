@@ -30,6 +30,7 @@ import functools
 import os
 
 import jax
+from slippi_ai.jax import pallas_utils
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
@@ -47,7 +48,7 @@ MIN_PROGRAMS = int(os.environ.get('GDN_PALLAS_MIN_PROGRAMS', 0))
 def _choose_vb(B, H, V):
   """V-block: 32 normally; halve it (more, smaller programs) when the grid
   would otherwise be too small to occupy the GPU (small learner batches)."""
-  vb = VB_DEFAULT
+  vb = pallas_utils.value_block(V, VB_DEFAULT)
   while vb > 16 and B * H * (V // vb) < MIN_PROGRAMS and V % (vb // 2) == 0:
     vb //= 2
   return vb
