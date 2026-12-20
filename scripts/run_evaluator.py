@@ -97,6 +97,9 @@ if __name__ == '__main__':
         'final stocks: '
         f'player={sum(s[0] for s in stocks) / len(stocks):.2f} '
         f'opponent={sum(s[1] for s in stocks) / len(stocks):.2f}')
+    from slippi_ai.jax.rl import evaluation
+    nsm = evaluation.summarize([evaluation.score_game(game) for game in games])
+    print(f'NSM: mean={nsm["nsm"]:+.6f} pooled={nsm["pooled_nsm"]:+.6f}')
     stages = sorted({game['stage'] for game in games})
     for stage in stages:
       stage_games = [game for game in games if game['stage'] == stage]
