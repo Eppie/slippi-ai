@@ -1,4 +1,5 @@
 import collections
+import os
 import enum
 import typing as tp
 
@@ -50,12 +51,16 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       functionalize: bool = False,
       dtype: str | DType = DType.FP32,
       device_index: tp.Optional[int] = None,
+      return_logits: bool = True,
+      time_major_inputs: bool = False,
   ):
     self._policy = policy
     self._batch_size = batch_size
     self.set_name_code(name_code)
     self._rating = rating
     self._compile = compile
+    self._return_logits = return_logits
+    self.time_major_inputs = time_major_inputs and policy.frame_skip == 1
 
     if run_on_cpu:
       raise NotImplementedError('run_on_cpu is not supported in JAX agents.')
@@ -89,8 +94,14 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
           name=name_code,
           rating=jnp.full([self._batch_size], self._rating),
       )
-      return policy.sample(
+      outputs, next_state = policy.sample(
           rngs, state_action, prev_state, needs_reset, **sample_kwargs)
+      if not return_logits:
+        # Frozen opponents send only their sampled controller to the simulator.
+        # Drop logits inside the compiled function to avoid materializing them
+        # in its output buffers on every actor step.
+        outputs = [SampleOutputs(output.controller_state, ()) for output in outputs]
+      return outputs, next_state
 
     if isinstance(dtype, str):
       dtype = DType(dtype)
@@ -107,6 +118,15 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       self._prev_controller = jax.device_put(
           self._prev_controller, self._device)
 
+    # Initialization can draw random numbers. Capture the RNG for compiled
+    # sampling only after those draws, as the unfused agent does.
+    self._hidden_state = self._policy.initial_state(batch_size, rngs)
+    if dtype is not DType.FP32:
+      self._hidden_state = jax_utils.cast_floats_to_dtype(
+          self._hidden_state, dtype.dtype)
+    if self._device is not None:
+      self._hidden_state = jax.device_put(self._hidden_state, self._device)
+
     # TODO: this shouldn't be necessay if we always make sure that the policy
     # parameters are in the correct dtype.
     sample = jax_utils.with_compute_dtype(sample, dtype.dtype)
@@ -115,7 +135,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
 
     if functionalize:
       self._jitted_sample = jax_utils.cached_functional_jit(
-          sample, policy, rngs, donate_argnums=(5,))
+          sample, policy, rngs, donate_argnums=(5,), mutable_cached_argnums=(1,))
     else:
       if pack_args:
         jitted_sample = jax_utils.packed_nnx_jit(
@@ -130,20 +150,28 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         policy: policies.Policy[ControllerType],
         /,
         rngs: nnx.Rngs,
-        states_and_resets: list[tuple[Game[S], jax.Array]],  # time-indexed
+        states_and_resets: list[tuple[Game[S], jax.Array]] | tuple[Game, jax.Array],
         name_code: jax.Array,
         prev_actions: list[ControllerType],  # only for first step
         initial_state: policies.RecurrentState,
     ) -> tuple[list[SampleOutputs[ControllerType]], list[ControllerType], policies.RecurrentState]:
-      """Runs the policy once per element of `states_and_resets`.
+      """Runs the policy once per input frame, maintaining action and RNG order.
 
-      Returns the flattened list of `len(states_and_resets) * frame_skip`
-      sample outputs, the prev_actions for the next call, and the final state.
+      Accepts frame-by-frame observations or a time-major observation block.
+      Returns one output per simulated frame, the next actions and the final state.
       """
-      stacked_states_and_resets = jax.tree.map(
-          lambda *xs: jnp.stack(xs, axis=0), *states_and_resets)
+      if isinstance(states_and_resets, list):
+        stacked_states_and_resets = jax.tree.map(
+            lambda *xs: jnp.stack(xs, axis=0), *states_and_resets)
+      else:
+        stacked_states_and_resets = states_and_resets
 
-      @nnx.scan(in_axes=(0, 0, nnx.Carry), out_axes=(0, nnx.Carry))
+      # Fully unrolled by default: the frames are few (agent batch_steps), and
+      # unrolled XLA slices and converts each input field once at static
+      # offsets instead of launching a dynamic slice and a convert per field
+      # per frame (about 85 extra tiny kernels per frame).
+      @nnx.scan(in_axes=(0, 0, nnx.Carry), out_axes=(0, nnx.Carry),
+                unroll=os.environ.get("SLIPPI_ACTOR_UNROLL", "1") == "1")
       def scan_fn(
           rngs: nnx.Rngs,
           state_and_reset: tuple[Game, jax.Array],
@@ -156,7 +184,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         next_actions = [so.controller_state for so in sample_outputs]
         return sample_outputs, (next_actions, new_state)
 
-      length = len(states_and_resets)
+      length = stacked_states_and_resets[1].shape[0]
 
       stacked_sample_outputs, (next_actions, final_state) = scan_fn(
           rngs.fork(split=length), stacked_states_and_resets,
@@ -176,7 +204,11 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
 
     if functionalize:
       self._jitted_multi_sample = jax_utils.cached_functional_jit(
-          multi_sample, policy, rngs, donate_argnums=(5,))
+          multi_sample, policy, rngs, donate_argnums=(5,), mutable_cached_argnums=(1,),
+          pack_inputs=(0,) if self.time_major_inputs and pack_args else ())
+      # Single-frame warmup and batched gameplay use the same RNG stream and
+      # must see the same weights after a policy update.
+      self._jitted_multi_sample.pure_states = self._jitted_sample.pure_states
     else:
       if pack_args:
         jitted_multi_sample = jax_utils.packed_nnx_jit(
@@ -186,13 +218,6 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
 
       self._jitted_multi_sample = jax_utils.cached_partial(
           jitted_multi_sample, policy, rngs)
-
-    self._hidden_state = self._policy.initial_state(batch_size, rngs)
-    if dtype is not DType.FP32:
-      self._hidden_state = jax_utils.cast_floats_to_dtype(
-          self._hidden_state, dtype.dtype)
-    if self._device is not None:
-      self._hidden_state = jax.device_put(self._hidden_state, self._device)
 
   def hidden_state(self) -> policies.RecurrentState:
     """Returns the current hidden state."""
@@ -211,6 +236,8 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     if self._device is not None:
       state = jax.device_put(state, self._device)
     self._policy.set_state(state)
+    if isinstance(self._jitted_sample, jax_utils.CachedFunctionalJit):
+      self._jitted_sample.update_pure_state(0, self._policy.get_state(to_numpy=False))
 
   @property
   def name_code(self) -> np.ndarray[tuple[int], np.dtype[data.NAME_DTYPE]]:
@@ -227,7 +254,10 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     self.step(game, needs_reset)
 
   def dummy_sample_outputs(self, shape: tp.Sequence[int]) -> SampleOutputs[ControllerType]:
-    outputs = self._policy.controller_head.dummy_sample_outputs(shape)
+    if self._return_logits:
+      outputs = self._policy.controller_head.dummy_sample_outputs(shape)
+    else:
+      outputs = SampleOutputs(self._policy.controller_head.dummy_controller(shape), ())
     return jax_utils.cast_floats_to_dtype(outputs, self._dtype.dtype)
 
   def step(
@@ -320,4 +350,19 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     assert len(sample_outputs) >= len(remaining)
     outputs.extend(sample_outputs[:len(remaining)])
     self._sample_outputs.extend(sample_outputs[len(remaining):])
+    return outputs
+
+  def multi_step_time_major(self, game: Game, resets: np.ndarray):
+    """Encode a block of consecutive frames in one pass over the game fields."""
+    if not self.time_major_inputs or self._sample_outputs:
+      raise ValueError('Time-major inference requires one action per frame.')
+    resets = resets.copy()
+    resets[0] |= self._needs_reset
+    self._needs_reset.fill(False)
+    states = (self._policy.network.encode_game(game), resets)
+    sample = self._jitted_multi_sample if self._compile else self._multi_sample
+    outputs, self._prev_controller, self._hidden_state = sample(
+        states, self._name_code, self._prev_controller, self._hidden_state)
+    for output in outputs:
+      jax.copy_to_host_async(output.controller_state)
     return outputs

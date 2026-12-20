@@ -2,6 +2,7 @@ import collections
 import contextlib
 import enum
 import dataclasses
+import itertools
 import logging
 import os
 import threading, queue
@@ -109,19 +110,23 @@ class DelayedAgent(tp.Generic[ControllerType, RecurrentState]):
     self.observation_config = observation_config
     self._batch_steps = batch_steps
     input_type = (reify_tuple_type(Game), bool)
-    input_buffers = [
-        utils.map_nt(lambda dtype: np.empty([batch_size], dtype=dtype), input_type)
-        for _ in range(batch_steps)
-    ]
-    self._input_buffers = tp.cast(
-        list[tuple[Game[Rank1], BoolArray[Rank1]]],
-        input_buffers)
     self._input_index = 0
 
     self._agent = build_basic_agent(
         policy=policy,
         batch_size=batch_size,
         **agent_kwargs)
+    self._time_major_buffer = None
+    if batch_steps and getattr(self._agent, 'time_major_inputs', False):
+      self._time_major_buffer = utils.map_nt(
+          lambda dtype: np.empty((batch_steps, batch_size), dtype), input_type)
+      self._input_buffers = [
+          utils.map_nt(lambda field: field[t], self._time_major_buffer)
+          for t in range(batch_steps)]
+    else:
+      self._input_buffers = [
+          utils.map_nt(lambda dtype: np.empty(batch_size, dtype), input_type)
+          for _ in range(batch_steps)]
     self.warmup = self._agent.warmup
     self.policy = policy
     self._batch_size = batch_size
@@ -158,12 +163,23 @@ class DelayedAgent(tp.Generic[ControllerType, RecurrentState]):
   def batch_size(self) -> int:
     return self._batch_size
 
+  def set_policy_state(self, state):
+    """Sets the policy's parameters as the agent runs them (its dtype and
+    device), falling back to the policy itself for agents without a cast."""
+    if hasattr(self._agent, 'set_policy_state'):
+      self._agent.set_policy_state(state)
+    else:
+      self.policy.set_state(state)
+
   @property
   def hidden_state(self) -> RecurrentState:
     return self._agent.hidden_state()
 
   def peek_n(self, n: int):
-    return utils.peek_deque(self._output_queue, n)
+    """Return queued actions in the order the game will consume them."""
+    if n > len(self._output_queue):
+      raise ValueError(f'Need {n} queued actions, have {len(self._output_queue)}')
+    return list(itertools.islice(self._output_queue, max(0, n)))
 
   def pop(self) -> SampleOutputs[ControllerType]:
     # Note: this returns device arrays for jax. We might want to copy at least
@@ -209,7 +225,10 @@ class DelayedAgent(tp.Generic[ControllerType, RecurrentState]):
 
     if self._input_index == self._batch_steps:
       with self.step_profiler:
-        sample_outputs = self._agent.multi_step(self._input_buffers)
+        if self._time_major_buffer is None:
+          sample_outputs = self._agent.multi_step(self._input_buffers)
+        else:
+          sample_outputs = self._agent.multi_step_time_major(*self._time_major_buffer)
       for output in sample_outputs:
         self._output_queue.append(output)
       self._input_index = 0
@@ -236,37 +255,41 @@ def _run_agent(
 ):
   """Breaks circular references."""
   # Not needed anymore since we rely on context managers instead of __del__.
-  while batch_steps == 0:
-    with state_queue_profiler:
-      next_item: tp.Optional[tuple[Game, BoolArray]] = state_queue.get()
-    if next_item is None:
-      state_queue.task_done()
-      return
-    game, needs_reset = next_item
-    with step_profiler:
-      sampled_controller = agent.step(game, needs_reset)
-      if agent == policies.Platform.JAX:
-        import jax
-        sampled_controller = jax.device_get(sampled_controller)
-    controller_queue.put(sampled_controller)
-    state_queue.task_done()
-
-  while batch_steps > 0:
-    states = []
-    for _ in range(batch_steps):
+  try:
+    while batch_steps == 0:
       with state_queue_profiler:
         next_item: tp.Optional[tuple[Game, BoolArray]] = state_queue.get()
       if next_item is None:
         state_queue.task_done()
         return
-      states.append(next_item)
-
-    with step_profiler:
-      sampled_controllers = agent.multi_step(states)
-
-    for controller in sampled_controllers:
-      controller_queue.put(controller)
+      game, needs_reset = next_item
+      with step_profiler:
+        sampled_controller = agent.step(game, needs_reset)
+        if agent == policies.Platform.JAX:
+          import jax
+          sampled_controller = jax.device_get(sampled_controller)
+      controller_queue.put(sampled_controller)
       state_queue.task_done()
+
+    while batch_steps > 0:
+      states = []
+      for _ in range(batch_steps):
+        with state_queue_profiler:
+          next_item: tp.Optional[tuple[Game, BoolArray]] = state_queue.get()
+        if next_item is None:
+          state_queue.task_done()
+          return
+        states.append(next_item)
+
+      with step_profiler:
+        sampled_controllers = agent.multi_step(states)
+
+      for controller in sampled_controllers:
+        controller_queue.put(controller)
+        state_queue.task_done()
+  except Exception as exc:
+    # Wake the consumer even when it is already blocked waiting for a move.
+    controller_queue.put(exc)
 
 class AsyncDelayedAgent(tp.Generic[ControllerType, RecurrentState]):
   """Delayed agent that runs inference asynchronously."""
@@ -303,7 +326,7 @@ class AsyncDelayedAgent(tp.Generic[ControllerType, RecurrentState]):
       logging.warning('No headroom, agent will effectively run synchronously.')
 
     self._skipped_outputs = 0
-    self._output_queue: utils.PeekableQueue[SampleOutputs[ControllerType]] \
+    self._output_queue: utils.PeekableQueue[SampleOutputs[ControllerType] | Exception] \
       = utils.PeekableQueue()
 
     self.dummy_sample_outputs = self._agent.dummy_sample_outputs([batch_size])
@@ -324,6 +347,14 @@ class AsyncDelayedAgent(tp.Generic[ControllerType, RecurrentState]):
   @property
   def batch_steps(self) -> int:
     return self._batch_steps or 1
+
+  def set_policy_state(self, state):
+    """Sets the policy's parameters as the agent runs them (its dtype and
+    device), falling back to the policy itself for agents without a cast."""
+    if hasattr(self._agent, 'set_policy_state'):
+      self._agent.set_policy_state(state)
+    else:
+      self.policy.set_state(state)
 
   @property
   def hidden_state(self) -> RecurrentState:
@@ -377,9 +408,16 @@ class AsyncDelayedAgent(tp.Generic[ControllerType, RecurrentState]):
       return
     self._state_queue.put((game, needs_reset))
 
+  def _read_output(self, timeout: tp.Optional[float] = None) -> SampleOutputs:
+    output = self._output_queue.get(timeout=timeout)
+    if isinstance(output, Exception):
+      self._output_queue.put(output)
+      raise RuntimeError('Asynchronous policy inference failed') from output
+    return output
+
   def pop(self) -> SampleOutputs:
     try:
-      output = self._output_queue.get(timeout=self._timeout)
+      output = self._read_output(timeout=self._timeout)
       self._timeout = None  # once the agent is compiled, we don't need a timeout anymore
       return output
     except queue.Empty:
@@ -400,8 +438,7 @@ class AsyncDelayedAgent(tp.Generic[ControllerType, RecurrentState]):
       needs_reset: BoolArray[Rank1]
   ) -> SampleOutputs:
     self.push(game, needs_reset)
-    delayed_controller = self._output_queue.get()
-    return delayed_controller
+    return self._read_output()
 
 def get_name_code(state: dict, name: str) -> int:
   name_map: dict[str, int] = state['name_map']

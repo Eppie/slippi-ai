@@ -18,6 +18,7 @@ overhead dominates small models on GPUs. The layouts are in the metadata.
 """
 
 import collections
+import os
 import io
 import json
 import math
@@ -516,6 +517,12 @@ class SessionRunner:
     session_options = ort.SessionOptions()
     # Silences warnings about unused initializers in the exported graph.
     session_options.log_severity_level = 3
+    # Tiny-batch CPU inference is fastest with a few threads; onnxruntime's
+    # default of one per core is several times slower on a 32-core machine.
+    intra_threads = os.environ.get('SLIPPI_ONNX_INTRA_OP_THREADS')
+    if intra_threads:
+      session_options.intra_op_num_threads = int(intra_threads)
+      session_options.inter_op_num_threads = 1
     if providers[0] not in _BUILT_IN and providers[0] in _plugin_providers():
       self.session = self._plugin_session(
           ort, policy, session_options, providers[0], cuda_graph)

@@ -18,6 +18,7 @@ import tree
 from slippi_ai import data, observations, paths, reward, utils
 from slippi_ai.flag_utils import dataclass_from_dict
 from slippi_ai.jax import controller_heads, embed, jax_utils, networks, policies, saving
+from slippi_ai.saving import load_state_from_disk
 from slippi_ai.tf import embed as tf_embed
 
 ArrayTree = dict[str | int, tp.Any]
@@ -312,8 +313,7 @@ def convert_state(source_state: dict) -> dict:
 def convert_file(source_path: str | Path, output_path: str | Path) -> None:
   source_path = Path(source_path)
   output_path = Path(output_path)
-  with source_path.open('rb') as f:
-    source_state = pickle.load(f)
+  source_state = load_state_from_disk(str(source_path))
   converted = convert_state(source_state)
   output_path.parent.mkdir(parents=True, exist_ok=True)
   with output_path.open('wb') as f:
@@ -332,7 +332,7 @@ def _frames(path: Path) -> data.Frames:
 def _tf_logits(source_path: Path, game_path: Path):
   from slippi_ai.tf import saving as tf_saving
 
-  policy = tf_saving.load_policy_from_disk(str(source_path))
+  policy = tf_saving.load_policy_from_state(load_state_from_disk(str(source_path)))
   frames = _frames(game_path)
   frames = frames._replace(state_action=policy.network.encode(frames.state_action))
   frames = utils.map_nt(lambda x: np.expand_dims(x, 1), frames)
