@@ -30,7 +30,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
-from slippi_ai.jax import pallas_utils
+from slippi_ai.jax import fp8, pallas_utils
 from slippi_ai.jax.pallas_utils import plgpu
 
 F32 = jnp.float32
@@ -187,14 +187,12 @@ def _call(kernel, args, out_shapes, M, N, K, config):
 
 
 def supported(M, D, F, dtype) -> bool:
-  """Whether resblock runs for r [M, D] and a hidden width F: on GPU (or in
-  Pallas interpret mode), bf16, and sizes that tile. SLIPPI_FFW_PALLAS=0
-  disables."""
-  if os.environ.get('SLIPPI_FFW_PALLAS', '1') == '0':
+  if os.environ.get('SLIPPI_FFW_PALLAS', '1') == '0' or not pallas_utils.enabled():
     return False
-  if not pallas_utils.enabled():
+  if jnp.dtype(dtype) not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
     return False
-  if dtype != jnp.bfloat16:
+  # Each LayerNorm program loads a whole row into a Triton tensor.
+  if D <= 0 or D > 2048 or D & (D - 1):
     return False
   for (BM, BN, BK, *_), (m, n, k) in ((FWD_CONFIG, (M, F, D)), (BWD_CONFIG, (M, F, D)),
                                        (DOWN_CONFIG, (M, D, F))):
@@ -203,12 +201,13 @@ def supported(M, D, F, dtype) -> bool:
   for rows, step, _ in (LN_FWD_CONFIG, LN_BWD_CONFIG):
     if M % rows or rows % step:
       return False
-  return D <= 2048
+  return True
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(7,))
 def resblock(r, gamma, beta, w1, b1, w2, b2, eps):
-  """r + gelu(LayerNorm(r) @ w1 + b1) @ w2 + b2 for r [M, D] (all bf16)."""
+  """r + gelu(LayerNorm(r) @ w1 + b1) @ w2 + b2 for r [M, D] (all bf16, or
+  all float16)."""
   return _rb_fwd(r, gamma, beta, w1, b1, w2, b2, eps)[0]
 
 
@@ -235,14 +234,24 @@ def _rb_bwd(eps, res, dout):
   dout = dout.astype(act)
   dh, dbp = _call(_bwd_kernel, (dout, pallas_utils.match_vma(w2, dout), h),
                   (((M, F), act), ((M // BWD_CONFIG[0], F), F32)), M, F, D, BWD_CONFIG)
-  dx = jnp.dot(dh, w1.T)
+  if fp8.enabled():
+    # One e5m2 copy of dh (both layouts, one pass) serves dx and dW1.
+    dh8, sdh = fp8.quantize(dh, fp8.E5M2)
+    w18, sw1 = fp8.quantize(w1, fp8.E4M3)
+    x8, sx = fp8.quantize(x, fp8.E4M3)
+    dx = fp8.mm(dh8, sdh, w18, sw1, ((1,), (1,)), act)  # [M, F] x [D, F] -> [M, D]
+    dw1 = fp8.mm(x8, sx, dh8, sdh, ((0,), (0,)), F32)  # [M, D] x [M, F] -> [D, F]
+  else:
+    dx = jnp.dot(dh, w1.T)
+    dw1 = None
   nprog = M // LN_BWD_CONFIG[0]
   dr, dgp, dbetap, db2p = _rows_call(
       _ln_bwd_kernel, (r, dx, dout, pallas_utils.match_vma(gamma, r), mean, rstd),
       (((M, D), act), ((nprog, D), F32), ((nprog, D), F32), ((nprog, D), F32)),
       M, LN_BWD_CONFIG, D=D)
   grads = [jnp.sum(dgp, axis=0), jnp.sum(dbetap, axis=0),
-           jnp.einsum('md,mf->df', x, dh, preferred_element_type=F32),
+           (jnp.einsum('md,mf->df', x, dh, preferred_element_type=F32)
+            if dw1 is None else dw1),
            jnp.sum(dbp, axis=0),
            jnp.einsum('mf,md->fd', a, dout, preferred_element_type=F32),
            jnp.sum(db2p, axis=0)]

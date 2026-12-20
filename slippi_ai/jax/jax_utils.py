@@ -368,6 +368,11 @@ def functionalize(f: tp.Callable[P, T]) -> tp.Callable[P, T]:
     return f(*args, **kwargs)
   return wrapped
 
+def _scan_step_inputs(inputs):
+  # Only used inside eval_shape. A scan body sees one timestep, including
+  # when the leading sequence is empty and there is no element to index.
+  return jax.tree.map(lambda x: x[0] if x.shape[0] else x.sum(axis=0, dtype=x.dtype), inputs)
+
 def dynamic_rnn(
     cell_fn: tp.Callable[[InputTree, RecurrentState], tuple[OutputTree, RecurrentState]],
     inputs: InputTree,
@@ -388,7 +393,8 @@ def dynamic_rnn(
   cell_fn = functionalize(cell_fn)
 
   # Workaround for https://docs.jax.dev/en/latest/notebooks/shard_map.html#scan-vma
-  _, state = jax.eval_shape(cell_fn, inputs, initial_state)
+  _, state = jax.eval_shape(
+      lambda xs, carry: cell_fn(_scan_step_inputs(xs), carry), inputs, initial_state)
   initial_state = jax.tree.map(as_vma, initial_state, state)
 
   return nnx.scan(
@@ -404,7 +410,9 @@ def dynamic_rnn_module(
     initial_state: RecurrentState,
 ) -> tuple[OutputTree, RecurrentState]:
   # Workaround for https://docs.jax.dev/en/latest/notebooks/shard_map.html#scan-vma
-  _, state = nnx.eval_shape(cell_fn, module, inputs, initial_state)
+  _, state = nnx.eval_shape(
+      lambda mod, xs, carry: cell_fn(mod, _scan_step_inputs(xs), carry),
+      module, inputs, initial_state)
   initial_state = jax.tree.map(as_vma, initial_state, state)
 
   return nnx.scan(
@@ -943,17 +951,21 @@ def packed_nnx_jit(
 CachedArgs = tp.TypeVarTuple('CachedArgs')
 
 class CachedFunctionalJit(tp.Generic[*CachedArgs, P, T]):
+  """Cache split NNX modules, retaining updates to the mutable cached arguments."""
 
   def __init__(
       self,
       func: tp.Callable[tp.Concatenate[tuple[*CachedArgs], P], T],
       *args: *CachedArgs,
       donate_argnums: tp.Sequence[int] = (),
+      mutable_cached_argnums: tp.Optional[tuple[int, ...]] = None,
+      pack_inputs: tp.Sequence[int] = (),
       **jit_kwargs,
   ):
     self.func = func
     self.donate_argnums = donate_argnums
     self.jit_kwargs = jit_kwargs
+    self.input_packers = {i: ArgPacker() for i in pack_inputs}
 
     self.graphdefs: list[nnx.GraphDef] = []
     self.pure_states: list[dict] = []
@@ -963,14 +975,23 @@ class CachedFunctionalJit(tp.Generic[*CachedArgs, P, T]):
       self.graphdefs.append(graphdef)
       self.pure_states.append(state.to_pure_dict())
 
+    self.mutable_indices = (tuple(range(len(args))) if mutable_cached_argnums is None
+                            else mutable_cached_argnums)
+    if mutable_cached_argnums is not None and 0 in donate_argnums:
+      raise ValueError('Cannot donate the cached modules when retaining read-only buffers.')
+
     def pure_func(
         pure_args: list[dict], *args: P.args, **kwargs: P.kwargs) -> tuple[T, list[dict]]:
       cached_args = self._from_pure_states(pure_args)
+      if self.input_packers:
+        args = tuple(self.input_packers[i].unpack(arg) if i in self.input_packers else arg
+                     for i, arg in enumerate(args))
       output = func(cached_args, *args, **kwargs)
-      pure_out = [nnx.state(arg).to_pure_dict() for arg in cached_args]
+      pure_out = [nnx.state(cached_args[i]).to_pure_dict() for i in self.mutable_indices]
       return output, pure_out
 
-    if 0 not in donate_argnums:
+    # Only donate the cached argument list when every buffer is replaced.
+    if mutable_cached_argnums is None and 0 not in donate_argnums:
       donate_argnums = (0, *donate_argnums)
 
     # Note: this is regular jax.jit, not nnx.jit
@@ -992,8 +1013,13 @@ class CachedFunctionalJit(tp.Generic[*CachedArgs, P, T]):
     self.pure_states[index] = new_state
 
   def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
+    if self.input_packers:
+      args = tuple(self.input_packers[i].pack(arg) if i in self.input_packers else arg
+                   for i, arg in enumerate(args))
     output, pure_out = self.jitted_func(self.pure_states, *args, **kwargs)
-    self.pure_states = pure_out
+    # Other compiled entry points may share these modules and RNG streams.
+    for index, state in zip(self.mutable_indices, pure_out, strict=True):
+      self.pure_states[index] = state
     return output
 
 @tp.overload
@@ -1842,7 +1868,10 @@ def get_process_gpu_memory_gb(target_pid: tp.Optional[int] = None) -> tp.Optiona
 
     for proc in processes:
       if proc.pid == target_pid:
-        # usedGpuMemory is returned in bytes
+        # usedGpuMemory is returned in bytes; it is None where NVML can't
+        # attribute memory per process (e.g. WSL2).
+        if proc.usedGpuMemory is None:
+          return 0.0
         return proc.usedGpuMemory / 1024**3
 
     return 0.0 # Process not found on GPU

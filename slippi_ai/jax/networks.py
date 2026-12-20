@@ -15,7 +15,7 @@ import tree
 from slippi_ai.jax import jax_utils
 from slippi_ai.jax import embed as embed_lib
 from slippi_ai.jax import embed_lookup
-from slippi_ai.jax import item_sum
+from slippi_ai.jax import fp8, item_sum
 from slippi_ai.types import (
   Controller, Game, Player, Nana, Item, S,
   Action, StateAction, Frames,
@@ -551,6 +551,10 @@ class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
     return self._unroll(inputs, reset, initial_state, residual=True)
 
   def _unroll(self, inputs: Array, reset: Array, initial_state, residual: bool):
+    if inputs.shape[0] == 0:
+      hidden = initial_state[1]
+      outputs = jnp.empty((0, *hidden.shape), hidden.dtype)
+      return (inputs + outputs if residual else outputs), initial_state
     batch_shape = inputs.shape[1:-1]
     if len(batch_shape) != 1:
       # One batch dim for the kernels and the scan below, e.g. for the
@@ -566,7 +570,10 @@ class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
 
     cell = self._core
     Wi, Wh, b, dtype = self._fused_params(inputs.dtype)
-    xw = jnp.einsum('tbd,dg->tbg', inputs.astype(dtype), Wi)  # [T, B, 4H]
+    if fp8.enabled():
+      xw = fp8.matmul(inputs.astype(dtype), Wi)
+    else:
+      xw = jnp.einsum('tbd,dg->tbg', inputs.astype(dtype), Wi)  # [T, B, 4H]
 
     if _use_lstm_pallas(inputs.shape[1], Wh.shape[0]):
       from slippi_ai.jax import lstm_pallas  # pylint: disable=g-import-not-at-top
@@ -634,24 +641,27 @@ class TensorFlowLayerNorm(nnx.Module):
 
 
 def _fused_resblock(residual: Array, block: 'ResBlock') -> Optional[Array]:
-  """The whole block via ffw_pallas.resblock when that computes the same thing
-  in the same dtype (nnx.LayerNorm with fast variance, bf16 everywhere,
-  default precision) and the shapes are supported, else None."""
+  """The whole block via ffw_pallas.resblock when it computes the same thing in
+  the same dtype (nnx.LayerNorm with fast variance, bf16 or float16 everywhere,
+  default precision), else None."""
   from slippi_ai.jax import ffw_pallas  # pylint: disable=g-import-not-at-top
   ln = block.layernorm
   if not isinstance(ln, nnx.LayerNorm) or not ln.use_fast_variance:
     return None
   if ln.scale is None or ln.bias is None or ln.reduction_axes != -1 or ln.feature_axes != -1:
     return None
+  act = jnp.dtype(residual.dtype)
+  if act not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
+    return None
   for module in (ln, block.linear1, block.linear2):
-    if module.dtype is not None and jnp.dtype(module.dtype) != jnp.bfloat16:
+    if module.dtype is not None and jnp.dtype(module.dtype) != act:
       return None
   for linear in (block.linear1, block.linear2):
     if linear.bias is None or linear.precision is not None:
       return None
   params = (ln.scale[...], ln.bias[...], block.linear1.kernel[...], block.linear1.bias[...],
             block.linear2.kernel[...], block.linear2.bias[...])
-  if any(a.dtype != jnp.bfloat16 for a in (residual, *params)):
+  if any(a.dtype != act for a in (residual, *params)):
     return None
   lead, D = residual.shape[:-1], residual.shape[-1]
   M = math.prod(lead)
