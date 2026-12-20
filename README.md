@@ -4,6 +4,10 @@ This project is the successor to [Phillip](https://github.com/vladfi1/phillip). 
 
 **Do not run Phillip or any other bots on the Slippi Ranked or Unranked ladders.**
 
+## Integration branch
+
+See [Training, simulation and evaluation](docs/integration.md) for the fork’s optional features, setup and checks. The main branch tracks upstream.
+
 ## Playing the Bot
 
 The bot is available to play via netplay on my [twitch channel](https://twitch.tv/x_pilot). Due to phillip's high delay (18+ frames) and buffer donation, it should feel like playing locally at up to 300ms ping.
