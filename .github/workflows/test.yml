@@ -3,7 +3,26 @@ name: slippi-ai test cases
 on: [push, pull_request]
 
 jobs:
+  integration:
+    if: github.repository == 'Eppie/slippi-ai'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - run: |
+        python -m pip install -r jax-requirements.txt
+        python -m pip install '.[train,tf,jax]' pytest parameterized
+        sudo apt-get update
+        sudo apt-get install -y zipmerge
+    - run: bash scripts/test_integration.sh
+
   test:
+    # The full upstream suite also requires Dolphin and a privately supplied ISO.
+    if: github.repository != 'Eppie/slippi-ai' || vars.SLIPPI_FULL_CI == 'true'
 
     runs-on: ${{ matrix.os }}
     strategy:
@@ -40,6 +59,7 @@ jobs:
         python tests/no_jax_import.py
         python tests/data_test.py
         python tests/data_batch_snapshot.py
+        python -m pytest -q tests/reward_test.py
         python tests/reward_test.py
 
     - name: Cache the test dataset
@@ -107,6 +127,7 @@ jobs:
       run: |
         python slippi_ai/jax/tests/networks_test.py
         python slippi_ai/jax/tests/rl_lib_test.py
+        python -m pytest -q slippi_ai/jax/tests/learner_test.py
         python slippi_ai/jax/tests/learner_test.py
 
     - name: JAX Imitation
