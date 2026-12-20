@@ -69,6 +69,15 @@ Imitation learning (the base case):
   `TrainManager.fetch_batch` calls `batch.to_frames(frame_skip)` then
   `network.encode`; this is the canonical single-player frame-skip data flow.
 - `train_lib.py` — shared training harness + combined policy/value training.
+- `learner.py` — the combined policy/value learner.
+- Advantage-weighted regression (offline RL) is available in both learners via
+  `learner.awr.enabled`: the data source supplies each frame's discounted
+  return to the end of the game (`Batch.returns`, from
+  `reward.discounted_returns`), and each step of the imitation loss is weighted
+  by `exp(advantage / beta)`. The advantage is relative to a small value head
+  on the policy network's outputs in `policy_learner.py`, and to the value
+  function, which is then regressed on those returns, in `learner.py`.
+  `reward.RewardConfig.hal()` is the reward this was tuned for.
 - `value_function.py` + `vf_learner.py`, `train_vf.py` — single-player value
   function (good reference for frame-skip `unroll` over list-actions).
 

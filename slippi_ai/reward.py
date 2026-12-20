@@ -17,6 +17,26 @@ def process_deaths(player_action: UInt16Array[S]) -> BoolArray[S]:
   # Prune all but the first frame of death
   return np.logical_and(np.logical_not(deaths[:-1]), deaths[1:])
 
+def process_last_stock(player_action: UInt16Array[S]) -> BoolArray[S]:
+  """Marks the death on which a player loses their last stock.
+
+  The game ends when a player loses their last stock, so that player is still
+  in a dying action state on the final frame, and the death that put them
+  there is the last one. This is inferred from the end of the game, so it needs
+  the whole game rather than a chunk of it. A player who quits while dying
+  counts as having lost their last stock.
+  """
+  if player_action.ndim != 1:
+    raise ValueError(
+        'Finding the last stock needs a whole unbatched game, got actions of '
+        f'shape {player_action.shape}.')
+
+  deaths = process_deaths(player_action)
+  last_stock = np.zeros_like(deaths)
+  if is_dying(player_action[-1]) and deaths.any():
+    last_stock[np.flatnonzero(deaths)[-1]] = True
+  return last_stock
+
 def process_damages(damages: np.ndarray) -> np.ndarray:
   damages = damages.astype(np.float32)
   return np.maximum(damages[1:] - damages[:-1], 0)
@@ -110,6 +130,14 @@ def is_aerial_shine(player: Player):
 
   return np.logical_and(is_spacie, is_shine)
 
+# HAL (https://ericyuegu.com/hillclimbing-melee) scores a percent of damage as
+# 1, a stock as 120 and the stock that decides the game as a further 50. Its
+# rewards are divided by 100 here, which puts damage on the same scale as in
+# the default reward.
+HAL_REWARD_SCALE = 100
+HAL_STOCK_VALUE = 120
+HAL_WIN_REWARD = 50
+
 @dataclasses.dataclass
 class RewardConfig:
   damage_ratio: float = 0.01
@@ -118,6 +146,11 @@ class RewardConfig:
   stalling_penalty: float = 0  # per second
   stalling_threshold: float = DEFAULT_STALLING_THRESHOLD
   nana_ratio: float = 0.5
+  # Reward for taking a stock.
+  stock_value: float = 1
+  # Extra reward for taking the opponent's last stock. Only available when
+  # rewards are computed from whole games (see compute_rewards).
+  win_bonus: float = 0
 
   @classmethod
   def default(cls):
@@ -128,6 +161,23 @@ class RewardConfig:
         stalling_penalty=0.2,
         stalling_threshold=DEFAULT_STALLING_THRESHOLD,
         nana_ratio=0.5,
+    )
+
+  @classmethod
+  def hal(cls):
+    """HAL's reward, divided by HAL_REWARD_SCALE.
+
+    Anything measured against the reward, such as the AWR temperature, is
+    rescaled the same way.
+    """
+    return cls(
+        damage_ratio=1 / HAL_REWARD_SCALE,
+        ledge_grab_penalty=0,
+        approaching_factor=0,
+        stalling_penalty=0,
+        nana_ratio=0,
+        stock_value=HAL_STOCK_VALUE / HAL_REWARD_SCALE,
+        win_bonus=HAL_WIN_REWARD / HAL_REWARD_SCALE,
     )
 
 def ko_diff(game: Game[S]) -> np.ndarray[S, np.dtype[np.int32]]:
@@ -145,22 +195,31 @@ def compute_rewards(
     stalling_penalty: float = 0,  # per second
     stalling_threshold: float = DEFAULT_STALLING_THRESHOLD,
     nana_ratio: float = 0.5,
+    stock_value: float = 1,
+    win_bonus: float = 0,
 ) -> np.ndarray:
   '''
     Args:
       game: nest of np.arrays of length T, from make_dataset.py
-      damage_ratio: How much damage (percent) counts relative to stocks
+      damage_ratio: Reward for each percent of damage dealt
+      stock_value: Reward for taking a stock
+      win_bonus: Extra reward for taking the opponent's last stock. Requires
+        game to be a whole unbatched game; see process_last_stock.
     Returns:
       A length (T-1) np.array of rewards
   '''
 
   def compute_base_reward(player: Player) -> np.ndarray:
-    deaths = process_deaths(player.action).astype(np.float32)
+    deaths = stock_value * process_deaths(player.action).astype(np.float32)
     damages = damage_ratio * process_damages(player.percent)
     return - (deaths + damages)
 
   def player_reward(player: Player, opponent: Player):
     reward = compute_base_reward(player)
+
+    if win_bonus != 0:
+      last_stock = process_last_stock(player.action).astype(np.float32)
+      reward -= win_bonus * last_stock
 
     if nana_ratio != 0 and player.nana != ():
       nana_reward = nana_ratio * compute_base_reward(player.nana)
@@ -181,11 +240,51 @@ def compute_rewards(
   rewards = player_reward(game.p0, game.p1) - player_reward(game.p1, game.p0)
 
   # sanity checks
-  assert np.all(rewards > -2)
-  assert np.all(rewards < 2)
+  max_reward = 1 + abs(stock_value) + abs(win_bonus)
+  assert np.all(rewards > -max_reward)
+  assert np.all(rewards < max_reward)
   assert rewards.dtype == np.float32
 
   return rewards
+
+def discounted_returns(
+    rewards: np.ndarray,
+    discount: float,
+    block_size: int = 128,
+) -> np.ndarray:
+  """Discounted sum of the rewards from each frame to the end of the game.
+
+  returns[t] = sum_k discount^k * rewards[t + k]
+
+  Args:
+    rewards: Length T array of per-frame rewards for one whole game.
+    discount: Per-frame discount factor.
+    block_size: Number of frames to compute at once.
+  Returns:
+    A length T float32 array of returns.
+  """
+  if rewards.ndim != 1:
+    raise ValueError(f'Expected one game of rewards, got shape {rewards.shape}.')
+
+  # Within a block the returns are suffix sums of the rewards discounted to the
+  # start of the block, which are then discounted back to their own frames.
+  # Short blocks keep the powers of the discount from underflowing.
+  powers = discount ** np.arange(block_size + 1, dtype=np.float64)
+  if not (0 < discount <= 1 and powers[-1] > 0):
+    raise ValueError(f'Unsupported discount {discount}.')
+
+  rewards = rewards.astype(np.float64)
+  returns = np.empty_like(rewards)
+  next_return = 0.0  # the return following the block
+
+  for end in range(len(rewards), 0, -block_size):
+    start = max(end - block_size, 0)
+    n = end - start
+    suffix_sums = np.cumsum((rewards[start:end] * powers[:n])[::-1])[::-1]
+    returns[start:end] = suffix_sums / powers[:n] + next_return * powers[n:0:-1]
+    next_return = returns[start]
+
+  return returns.astype(np.float32)
 
 def player_stats(
     player: Player,

@@ -217,20 +217,34 @@ class Batch(NamedTuple, tp.Generic[S]):
   rating: FloatArray[S]
   is_resetting: BoolArray[S]
   reward: FloatArray[S]
+  # Discounted sum of the rewards from each frame to the end of the game; same
+  # shape as the reward. Zeros unless the data source has a return_discount.
+  returns: FloatArray[S]
 
   def to_frames(
     self,
     frame_skip: int,
     discount: float = 1.0,
+    with_returns: bool = False,
   ) -> Frames[S, Controller[S]]:
+    """Converts a batch of raw frames to frame-skipped steps.
+
+    Args:
+      frame_skip: Number of raw frames per step.
+      discount: Per-frame discount for summing the rewards within a step.
+      with_returns: Whether to include the returns from the data source,
+        which must have been built with a return_discount.
+    """
     B, T = self.is_resetting.shape
     assert self.reward.shape == (B, T - 1)
+    assert self.returns.shape == (B, T - 1)
 
     if T % frame_skip != 0:
       raise ValueError(f"Unroll length {T} is not divisible by frame_skip {frame_skip}.")
 
     sliced_reward = self.reward[:, frame_skip - 1:]
-    sliced_batch = self._replace(reward=sliced_reward)
+    sliced_returns = self.returns[:, frame_skip - 1:]
+    sliced_batch = self._replace(reward=sliced_reward, returns=sliced_returns)
 
     def reshape(x: np.ndarray):
       B, T = x.shape
@@ -252,6 +266,9 @@ class Batch(NamedTuple, tp.Generic[S]):
     discounts = discount ** np.arange(frame_skip)
     reward = np.vecdot(reshaped.reward, discounts)
 
+    # The return of a step is the return of its first frame.
+    returns = reshaped.returns[..., 0] if with_returns else ()
+
     return Frames(
         state_action=StateAction(
             state=game,
@@ -261,6 +278,7 @@ class Batch(NamedTuple, tp.Generic[S]):
         ),
         is_resetting=is_resetting,
         reward=reward,
+        returns=returns,
     )
 
 
@@ -315,15 +333,17 @@ def delayed_frames(
   )
 
   if keep_prefix_rewards:
-    reward = frames.reward[:unroll_length - 1]
+    keep_rewards = lambda x: x[:unroll_length - 1]
   else:
     # Only use rewards that follow actions.
-    reward = keep_actions(frames.reward)
+    keep_rewards = keep_actions
 
   return Frames(
       state_action=state_action,
       is_resetting=keep_states(frames.is_resetting),
-      reward=reward,
+      reward=keep_rewards(frames.reward),
+      # Slicing leaves missing returns as ().
+      returns=keep_rewards(frames.returns),
   )
 
 
@@ -766,8 +786,14 @@ class TrajectoryManager:
       game_filter: Optional[Callable[[Game[Rank1]], bool]] = None,
       observation_filter: Optional[observations.ObservationFilter] = None,
       reward_kwargs: dict = {},
+      return_discount: Optional[float] = None,
       rng: Optional[random.Random] = None,
   ):
+    """
+    Args:
+      return_discount: Per-frame discount for the returns, which are computed
+        over the whole game. If None the returns are left as zeros.
+    """
     self.source = source
     self.unroll_length = unroll_length
     self.overlap = overlap
@@ -776,6 +802,7 @@ class TrajectoryManager:
     self.game_filter = game_filter or (lambda _: True)
     self.observation_filter = observation_filter
     self.reward_kwargs = reward_kwargs
+    self.return_discount = return_discount
     self.encode_name = encode_name
 
     self.needs_game = True
@@ -793,6 +820,10 @@ class TrajectoryManager:
       break
 
     self.reward = reward.compute_rewards(game, **self.reward_kwargs)
+    if self.return_discount is None:
+      self.returns = np.zeros_like(self.reward)
+    else:
+      self.returns = reward.discounted_returns(self.reward, self.return_discount)
 
     if self.observation_filter is not None:
       self.observation_filter.reset()
@@ -836,6 +867,7 @@ class TrajectoryManager:
 
     # Rewards could be deferred to the learner.
     rewards = self.reward[start:end - 1]
+    returns = self.returns[start:end - 1]
     is_resetting = np.full([self.unroll_length], False)
     is_resetting[0] = needs_reset
 
@@ -845,6 +877,7 @@ class TrajectoryManager:
         self.rating_chunk,
         is_resetting,
         rewards,
+        returns,
     ])
 
     meta = ChunkMeta(start=start, end=end, meta=self.info.meta)
@@ -947,6 +980,7 @@ class WebDataSource(AbstractDataSource):
       extra_frames: int = 1,
       random_offset: int = 0,
       reward_kwargs: dict = {},
+      return_discount: Optional[float] = None,
       name_map: Optional[dict[str, int]] = None,
       observation_config: Optional[observations.ObservationConfig] = None,
       num_workers: int = 0,
@@ -1054,6 +1088,7 @@ class WebDataSource(AbstractDataSource):
             random_offset=random_offset,
             observation_filter=build_observation_filter(),
             reward_kwargs=reward_kwargs,
+            return_discount=return_discount,
             encode_name=self.encode_name,
             rng=row_rng(seed, row),
         ) for row in range(batch_size)
@@ -1170,6 +1205,7 @@ class DataSource(AbstractDataSource):
       extra_frames: int = 1,
       random_offset: int = 0,
       reward_kwargs: dict = {},
+      return_discount: Optional[float] = None,
       balance_characters: bool = False,
       group_characters: bool = False,
       name_map: Optional[dict[str, int]] = None,
@@ -1222,6 +1258,7 @@ class DataSource(AbstractDataSource):
             random_offset=random_offset,
             observation_filter=build_observation_filter(),
             reward_kwargs=reward_kwargs,
+            return_discount=return_discount,
             encode_name=self.encode_name,
             rng=row_rng(seed, row),
         ) for row in range(batch_size)
@@ -1258,11 +1295,14 @@ class DataSource(AbstractDataSource):
 def _shared_batch_arrays(alloc: shared_arrays.Allocation[Batch]) -> list[np.ndarray]:
   """Flat list of batch arrays from an allocation with uniform leaf shapes.
 
-  All leaves are allocated with time dimension chunk_size; the reward array
-  (which has chunk_size - 1 frames) is exposed as a view.
+  All leaves are allocated with time dimension chunk_size; the reward and
+  returns arrays (which have chunk_size - 1 frames) are exposed as views.
   """
   arrays: Batch = alloc.arrays
-  arrays = arrays._replace(reward=arrays.reward[..., :-1])
+  arrays = arrays._replace(
+      reward=arrays.reward[..., :-1],
+      returns=arrays.returns[..., :-1],
+  )
   return utils.cached_flatten(Batch)(arrays)
 
 
@@ -1280,6 +1320,7 @@ def _shared_memory_data_worker(
     extra_frames: int,
     random_offset: int,
     reward_kwargs: dict,
+    return_discount: Optional[float],
     seed: Optional[int],
     balance_characters: bool,
     group_characters: bool,
@@ -1338,6 +1379,7 @@ def _shared_memory_data_worker(
             random_offset=random_offset,
             observation_filter=build_observation_filter(),
             reward_kwargs=reward_kwargs,
+            return_discount=return_discount,
             encode_name=encode_name,
             rng=row_rng(seed, row_start + i),
         ) for i in range(num_rows)
@@ -1406,6 +1448,7 @@ class SharedMemoryDataSource(AbstractDataSource):
       extra_frames: int = 1,
       random_offset: int = 0,
       reward_kwargs: dict = {},
+      return_discount: Optional[float] = None,
       balance_characters: bool = False,
       group_characters: bool = False,
       name_map: Optional[dict[str, int]] = None,
@@ -1506,6 +1549,7 @@ class SharedMemoryDataSource(AbstractDataSource):
               extra_frames=extra_frames,
               random_offset=random_offset,
               reward_kwargs=reward_kwargs,
+              return_discount=return_discount,
               seed=seed,
               balance_characters=balance_characters,
               group_characters=group_characters,
@@ -1645,6 +1689,7 @@ class TimeBatchedDataSource(AbstractDataSource):
             rating=slice(batch.rating),
             is_resetting=slice(batch.is_resetting),
             reward=batch.reward[:, start:end - 1],
+            returns=batch.returns[:, start:end - 1],
         ),
         meta=ChunkMeta(
             start=batch_with_meta.meta.start + start,

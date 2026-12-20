@@ -65,6 +65,8 @@ class TrainManager:
     self.data_sharding = data_sharding
     self.epoch_offset = epoch_offset
     self.last_epoch = 0.
+    # AWR takes its returns from the data source.
+    self.with_returns = learner.config.awr.enabled
 
     # Initialize hidden state (and shard if multi-device)
     hidden_state = learner.initial_state(data_source.batch_size, self.rngs)
@@ -99,7 +101,7 @@ class TrainManager:
     if np.any(batch.is_resetting[:, 1:]):
       raise ValueError("Unexpected mid-episode reset.")
 
-    frames = batch.to_frames(self.frame_skip)
+    frames = batch.to_frames(self.frame_skip, with_returns=self.with_returns)
 
     # Encode frames using the policy's network
     # TODO: when prefetching, calling network.encode can result strange
@@ -348,6 +350,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       extra_frames=policy.delay + policy.frame_skip,
       observation_config=config.observation,
       reward_kwargs=dataclasses.asdict(config.reward),
+      return_discount=config.learner.return_discount(),
   )
   exit_stack.callback(train_data.shutdown)
   exit_stack.callback(test_data.shutdown)

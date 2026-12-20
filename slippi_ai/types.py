@@ -273,3 +273,7 @@ class Frames(NamedTuple, Generic[S, Action]):
   is_resetting: BoolArray[S]
   # The reward will have length one less than the states and actions.
   reward: FloatArray[S]
+  # Discounted sum of the rewards from each step to the end of the game, with
+  # the same length as the reward. Defaults to () ("missing") for callers that
+  # estimate returns from the rewards instead.
+  returns: FloatArray[S] = ()  # type: ignore

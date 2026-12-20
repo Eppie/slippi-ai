@@ -66,6 +66,8 @@ class TrainManager:
     self.data_sharding = data_sharding
     self.epoch_offset = epoch_offset
     self.last_epoch = epoch_offset
+    # AWR takes its returns from the data source.
+    self.with_returns = learner.config.awr.enabled
 
     hidden_state = learner.initial_state(data_source.batch_size, self.rngs)
     if data_sharding is not None:
@@ -96,7 +98,7 @@ class TrainManager:
     if np.any(batch.is_resetting[:, 1:]):
       raise ValueError("Unexpected mid-episode reset.")
 
-    frames = batch.to_frames(self.frame_skip)
+    frames = batch.to_frames(self.frame_skip, with_returns=self.with_returns)
     frames = frames._replace(state_action=self._encode_state_action(frames.state_action))
 
     if self.prefetch > 0:
@@ -268,7 +270,11 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     restore_config = flag_utils.dataclass_from_dict(
         Config, combined_state['config'])
 
-    for key in ['value_function', 'value_optimizer']:
+    unused_keys = ['value_function', 'value_optimizer']
+    if not config.learner.awr.enabled:
+      # The value head only exists for AWR.
+      unused_keys += ['value_head', 'value_head_optimizer']
+    for key in unused_keys:
       if key in combined_state['state']:
         del combined_state['state'][key]
         logging.warning(f'Removing {key} from state')
@@ -347,6 +353,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       policy=policy,
       config=config.learner,
       mesh=mesh,
+      rngs=rngs,
   )
 
   ### Dataset Creation ###
@@ -370,6 +377,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       extra_frames=policy.delay + config.policy.frame_skip,
       observation_config=config.observation,
       reward_kwargs=dataclasses.asdict(config.reward),
+      return_discount=config.learner.return_discount(),
   )
   exit_stack.callback(train_data.shutdown)
   exit_stack.callback(test_data.shutdown)

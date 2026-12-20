@@ -13,7 +13,7 @@ import fancyflags as ff
 import wandb
 
 import melee
-from slippi_ai import flag_utils, paths
+from slippi_ai import flag_utils, paths, reward as reward_lib
 from slippi_ai.jax import train_lib, train_policy, embed, networks, saving
 from skypilot import launch
 
@@ -102,6 +102,12 @@ if __name__ == '__main__':
   )
 
   WITH_VF = flags.DEFINE_bool('with_vf', False, 'Train a value function')
+  AWR = flags.DEFINE_bool(
+      'awr', False,
+      'Offline RL: weight the imitation loss by advantage (see '
+      'config.learner.awr), using HAL\'s reward unless config.reward is set. '
+      'The advantages are relative to the value function with --with_vf, and '
+      'otherwise to a much cheaper value head on the policy.')
   TOY_DATA = flags.DEFINE_bool('toy_data', False, 'Use toy data for quick testing')
 
   CHAR = flags.DEFINE_string('char', 'falco', 'Character to use')
@@ -127,6 +133,12 @@ if __name__ == '__main__':
   @launch.wrap
   def main(_):
     config = flag_utils.dataclass_from_dict(train_lib.Config, CONFIG.value)
+
+    if AWR.value:
+      config.learner.awr.enabled = True
+      # Use HAL's reward unless one was given on the command line.
+      if config.reward == reward_lib.RewardConfig.default():
+        config.reward = reward_lib.RewardConfig.hal()
 
     delay = config.policy.delay
 
@@ -209,6 +221,9 @@ if __name__ == '__main__':
 
         if config.embed.with_rating:
           parts.append('rating')
+
+        if config.learner.awr.enabled:
+          parts.append('awr')
 
         if config.max_names == 0:
           parts.append('noname')
