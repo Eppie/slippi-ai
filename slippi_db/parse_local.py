@@ -9,10 +9,13 @@ Root
   parsed.sqlite
   meta.json
 
-Raw contains .zip and .7z archives of .slp files, possibly nested under
-subdirectories. The raw.json metadata file contains information about each
-raw archive, including whether it has been processed. Once a raw archive has
-been processed, it may be removed to save space.
+Raw contains .zip, .7z and .slpc archives of .slp files, possibly nested
+under subdirectories. The raw.json metadata file contains information about
+each raw archive, including whether it has been processed. Once a raw archive
+has been processed, it may be removed to save space.
+
+Reading .slpc archives needs the slippack executable; see
+utils.slippack_binary.
 
 The Parsed directory is populated by this script with a parquet file for each
 processed .slp file. These files are named by the MD5 hash of the .slp file,
@@ -24,8 +27,8 @@ imitation learning to know which files to train on.
 
 Usage: python slippi_db/parse_local.py --root=Root [--threads N] [--dry_run]
 
-This will process all unprocessed .zip and .7z files in the Raw directory,
-overwriting any existing files in Parsed, and will update parsed.sqlite.
+This will process all unprocessed archives in the Raw directory, overwriting
+any existing files in Parsed, and will update parsed.sqlite.
 """
 
 import concurrent.futures
@@ -499,7 +502,14 @@ def parse_chunk(
     tmpdir: str,
     compression_options: dict = {},
     pool: Optional[concurrent.futures.ProcessPoolExecutor] = None,
+    safe: bool = False,
 ) -> list[dict]:
+  """Parses a chunk of files.
+
+  If safe, a file that fails to parse gets an invalid result rather than
+  raising.
+  """
+  parse_fn = parse_slp_safe if safe else parse_slp
   parse_slp_kwargs = dict(
       output_dir=output_dir,
       tmpdir=tmpdir,
@@ -509,11 +519,11 @@ def parse_chunk(
   if pool is None:
     results = []
     for file in chunk:
-      results.append(parse_slp(file, **parse_slp_kwargs))
+      results.append(parse_fn(file, **parse_slp_kwargs))
     return results
   else:
     futures = [
-        pool.submit(parse_slp, f, **parse_slp_kwargs)
+        pool.submit(parse_fn, f, **parse_slp_kwargs)
         for f in chunk]
     return [f.result() for f in futures]
 
@@ -584,6 +594,90 @@ def parse_7zs(
 
   if pool is not None:
     pool.shutdown()
+
+  return results
+
+def parse_slpcs(
+    raw_dir: str,
+    to_process: list[str],
+    output_dir: str,
+    num_threads: int = 1,
+    compression_options: dict = {},
+    chunk_size_gb: float = 0.5,
+    in_memory: bool = True,
+    num_extractors: int = 3,
+) -> list[dict]:
+  """Parses the replays in slippack (.slpc) archives, a chunk at a time.
+
+  Replays that fail to parse are recorded as invalid, as they are for zip
+  archives.
+
+  With more than one thread, num_extractors chunks are extracted and parsed at
+  a time, so that the parsers have work while the next chunk is extracted.
+  That many extracted chunks are in the temporary directory at once.
+  """
+  to_process = [f for f in to_process if f.endswith(utils.SLPC_SUFFIX)]
+  if not to_process:
+    print("No slpc files to process.")
+    return []
+
+  print("Processing slpc files.")
+  chunks: list[utils.SlpcChunk] = []
+  raw_names = []  # per chunk
+  for f in to_process:
+    new_chunks = utils.traverse_slpc(
+        os.path.join(raw_dir, f), chunk_size_gb=chunk_size_gb)
+    num_files = sum(len(c.files) for c in new_chunks)
+    print(f"Found {num_files} slp files in {f}, split into "
+          f"{len(new_chunks)} chunks.")
+    chunks.extend(new_chunks)
+    raw_names.extend([f] * len(new_chunks))
+
+  tmpdir = utils.get_tmp_dir(in_memory=in_memory)
+  pool = None
+  if num_threads > 1:
+    pool = concurrent.futures.ProcessPoolExecutor(num_threads)
+
+  def parse(chunk: utils.SlpcChunk, raw_name: str) -> list[dict]:
+    with chunk.extract(in_memory) as files:
+      chunk_results = parse_chunk(
+          files, output_dir,
+          tmpdir=tmpdir,
+          compression_options=compression_options,
+          pool=pool,
+          safe=True)
+
+    for result in chunk_results:
+      result['raw'] = raw_name
+    return chunk_results
+
+  extractors = None
+  if pool is None:
+    results_by_chunk = map(parse, chunks, raw_names)
+  else:
+    extractors = concurrent.futures.ThreadPoolExecutor(num_extractors)
+    results_by_chunk = extractors.map(parse, chunks, raw_names)
+
+  results = []
+  num_valid = 0
+  progress = tqdm.tqdm(
+      total=sum(len(c.files) for c in chunks), desc="Parsing", unit="slp",
+      smoothing=0)
+  try:
+    for chunk_results in results_by_chunk:
+      results.extend(chunk_results)
+
+      num_valid += sum(r['valid'] for r in chunk_results)
+      progress.update(len(chunk_results))
+      progress.set_postfix(valid=f'{num_valid / len(results):.1%}')
+  finally:
+    progress.close()
+    # Chunks that are being parsed finish, and clean up their temporary
+    # directories, before the parsers are shut down.
+    if extractors is not None:
+      extractors.shutdown(cancel_futures=True)
+    if pool is not None:
+      pool.shutdown()
 
   return results
 
@@ -970,6 +1064,7 @@ def run_parsing(
     compression_options: dict = {},
     chunk_size_gb: float = 0.5,
     in_memory: bool = True,
+    num_extractors: int = 3,
     reprocess: bool = False,
     reparse_missing_netplay: bool = False,
     reparse_missing_parsed: bool = False,
@@ -1092,6 +1187,10 @@ def run_parsing(
       raw_dir, to_process, output_dir, num_threads,
       compression_options, chunk_size_gb, in_memory)
 
+  results.extend(parse_slpcs(
+      raw_dir, to_process, output_dir, num_threads,
+      compression_options, chunk_size_gb, in_memory, num_extractors))
+
   # TODO: handle raw .slp and .slp.gz files
 
   print("Processing zip files.")
@@ -1108,7 +1207,7 @@ def run_parsing(
   for result, raw_name in zip(zip_results, raw_names):
     result['raw'] = raw_name
 
-  # Combine 7z and zip results
+  # Combine the 7z, slpc and zip results
   results.extend(zip_results)
 
   if results:
@@ -1148,6 +1247,10 @@ if __name__ == '__main__':
   THREADS = flags.DEFINE_integer('threads', 1, 'number of threads')
   CHUNK_SIZE = flags.DEFINE_float('chunk_size', 0.5, 'max chunk size in GB')
   IN_MEMORY = flags.DEFINE_bool('in_memory', True, 'extract in memory')
+  EXTRACTORS = flags.DEFINE_integer(
+      'extractors', 3,
+      'Chunks of an slpc archive to extract and parse at a time. Each holds '
+      'up to --chunk_size GB of extracted replays.')
   LOG_INTERVAL = flags.DEFINE_integer('log_interval', 30, 'seconds between progress logs')
   COMPRESSION = flags.DEFINE_enum_class(
       name='compression',
@@ -1183,6 +1286,7 @@ if __name__ == '__main__':
         num_threads=THREADS.value,
         chunk_size_gb=CHUNK_SIZE.value,
         in_memory=IN_MEMORY.value,
+        num_extractors=EXTRACTORS.value,
         compression_options=dict(
             compression=COMPRESSION.value,
             compression_level=COMPRESSION_LEVEL.value,

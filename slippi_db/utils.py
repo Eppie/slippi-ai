@@ -440,6 +440,75 @@ def traverse_7z_fast(
 
   return [SevenZipChunk(path, chunk) for chunk in chunks]
 
+SLPC_SUFFIX = '.slpc'
+
+def slippack_binary() -> str:
+  """The slippack executable, which reads .slpc archives.
+
+  See https://github.com/Eppie/slippack. Set SLIPPACK_BINARY if it isn't on
+  the PATH.
+  """
+  return os.environ.get('SLIPPACK_BINARY', 'slippack')
+
+class SlpcChunk:
+  """Some of the replays in a slippack (.slpc) archive."""
+
+  def __init__(self, path: str, files: list[str]) -> None:
+    self.path = path
+    self.files = files
+
+  @contextmanager
+  def extract(self, in_memory: bool = True) -> Generator[list[LocalFile], None, None]:
+    """Extract the chunk to a temporary directory and return the files."""
+    with tempfile.TemporaryDirectory(dir=get_tmp_dir(in_memory=in_memory)) as tmpdir:
+      names_path = os.path.join(tmpdir, 'names.txt')
+      with open(names_path, 'w') as f:
+        f.writelines(name + '\n' for name in self.files)
+
+      out_dir = os.path.join(tmpdir, 'files')
+      subprocess.check_call([
+          slippack_binary(), 'x', self.path, '-d', out_dir, '--no-progress',
+          '@' + names_path])
+      yield [SimplePath(out_dir, name) for name in self.files]
+
+def traverse_slpc(
+    path: str,
+    chunk_size_gb: float = 0.5,
+) -> list[SlpcChunk]:
+  """Split the replays in a slippack archive into chunks of bounded size.
+
+  Chunks follow the archive's order. Extracting a chunk also decodes the
+  record pools that its replays share with the rest of the archive, so very
+  small chunks repeat that work.
+  """
+  # One "size  name" line per file, with sizes in bytes before compression.
+  listing = subprocess.run(
+      [slippack_binary(), 'l', path],
+      check=True, capture_output=True, text=True).stdout
+
+  max_chunk_size = chunk_size_gb * 1024**3
+  chunks: list[SlpcChunk] = []
+  names: list[str] = []
+  chunk_size = 0
+
+  for line in listing.splitlines():
+    size, name = line.split('  ', 1)
+    if not name.endswith(_SLP_SUFFIX):
+      continue
+
+    if names and chunk_size + int(size) > max_chunk_size:
+      chunks.append(SlpcChunk(path, names))
+      names = []
+      chunk_size = 0
+
+    names.append(name)
+    chunk_size += int(size)
+
+  if names:
+    chunks.append(SlpcChunk(path, names))
+
+  return chunks
+
 _SLP_SUFFIX = '.slp'
 SLPZ_SUFFIX = '.slpz'
 VALID_SUFFIXES = [

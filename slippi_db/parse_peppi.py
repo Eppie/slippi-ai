@@ -126,6 +126,84 @@ RANDALL_HLR = np.array([
 
 _ITEM_TYPE_STRUCT = types.reify_tuple_type(types.Item)
 
+def _list_offsets(list_array: pa.ListArray) -> np.ndarray:
+  """Where each list starts in the list array's flattened values."""
+  offsets = list_array.offsets.to_numpy()
+  return offsets - offsets[0]
+
+def _item_slots(item_ids: pa.ListArray) -> tuple[np.ndarray, np.ndarray]:
+  """Gives every item on every frame the slot that it keeps while it exists.
+
+  Args:
+    item_ids: The IDs of the items that exist on each frame.
+
+  Returns:
+    The frame and the slot of each entry of the flattened lists of items.
+  """
+  offsets = _list_offsets(item_ids)
+  ids = item_ids.flatten().to_numpy()
+  lengths = np.diff(offsets)
+  num_frames = len(lengths)
+  frames = np.repeat(np.arange(num_frames), lengths)
+
+  # The slots only change on frames whose items differ from those of the
+  # frame before, which are few, so only those go through the assigner. A
+  # frame has the same items if it has as many and each one matches the one
+  # that many entries earlier, i.e. at the same position in the frame before.
+  previous_lengths = np.concatenate([[0], lengths[:-1]])
+  changed = lengths != previous_lengths
+  comparable = np.flatnonzero(~changed[frames])
+  different = ids[comparable] != ids[comparable - lengths[frames[comparable]]]
+  changed[frames[comparable[different]]] = True
+
+  assigner = parsing_utils.ItemAssigner()
+  slots = np.zeros(len(ids), dtype=np.int64)
+  for frame in np.flatnonzero(changed):
+    start, end = offsets[frame], offsets[frame + 1]
+    slots[start:end] = assigner.assign(ids[start:end].tolist())
+
+  # Every other frame has the slots of the last frame that changed. Frames
+  # before the first change have no items.
+  source = np.maximum.accumulate(np.where(changed, np.arange(num_frames), 0))
+  position = np.arange(len(ids)) - offsets[frames]
+  slots = slots[offsets[source[frames]] + position]
+
+  return frames, slots
+
+def _fod_platform_heights(
+    fod_platforms: peppi_py.frame.FodPlatformMove,
+    game_length: int,
+) -> list[np.ndarray]:
+  """The height of each Fountain of Dreams platform on each frame.
+
+  The platforms are indexed by peppi_py.frame.FodPlatform.
+  """
+  assert len(fod_platforms.platform) == game_length
+  lengths = np.diff(_list_offsets(fod_platforms.platform))
+  frames = np.repeat(np.arange(game_length), lengths)
+  platforms = fod_platforms.platform.flatten().to_numpy()
+  heights = fod_platforms.height.flatten().to_numpy()
+  assert len(platforms) == len(heights) == len(frames)
+
+  # Initial heights are always 20 and 28
+  initial_heights = [28., 20.]
+  result = []
+
+  for platform, initial_height in enumerate(initial_heights):
+    moved = platforms == platform
+    # A platform keeps the height of its last move; when it moves more than
+    # once on a frame the last of those moves is the one that counts.
+    last_move = np.full(game_length, -1)
+    last_move[frames[moved]] = np.flatnonzero(moved)
+    last_move = np.maximum.accumulate(last_move)
+
+    platform_heights = np.full(game_length, initial_height, dtype=np.float32)
+    has_moved = last_move >= 0
+    platform_heights[has_moved] = heights[last_move[has_moved]]
+    result.append(platform_heights)
+
+  return result
+
 def parse_items(
     game_length: int,
     peppi_items: peppi_py.frame.Item | None,
@@ -136,14 +214,9 @@ def parse_items(
   )
 
   if peppi_items is not None:
-    assigner = parsing_utils.ItemAssigner()
-    slots_by_frame: list[list[int]] = []
-
-    for frame, ids in enumerate(peppi_items.id):
-      # Converting slots to numpy saves a lot of time
-      slots = assigner.assign(ids.values)
-      slots_by_frame.append(slots)
-      transposed_items.exists[frame][slots] = True
+    assert len(peppi_items.id) == game_length
+    frames, slots = _item_slots(peppi_items.id)
+    transposed_items.exists[frames, slots] = True
 
     to_copy = [
         (peppi_items.type, transposed_items.type),
@@ -154,9 +227,9 @@ def parse_items(
 
     for list_array, np_array in to_copy:
       assert len(list_array) == game_length
-      for frame, (slots, array) in enumerate(zip(slots_by_frame, list_array)):
-        # assert len(slots) == len(array)
-        np_array[frame][slots] = array.values.to_numpy()
+      values = list_array.flatten().to_numpy()
+      assert len(values) == len(slots)
+      np_array[frames, slots] = values
 
   items = utils.map_nt(np.transpose, transposed_items)
 
@@ -205,17 +278,8 @@ def from_peppi(peppi_game: peppi_py.Game) -> types.GAME_TYPE:
   assert LEFT.value == 1
 
   if stage is melee.Stage.FOUNTAIN_OF_DREAMS and frames.fod_platforms:
-    # Initial heights are always 20 and 28
-    current_heights = [28., 20.]
-
-    for i, (platforms, heights) in enumerate(
-        zip(frames.fod_platforms.platform, frames.fod_platforms.height)):
-
-      for platform, height in zip(platforms, heights):
-        current_heights[platform] = height.as_py()
-
-      for platform in (LEFT, RIGHT):
-        fod_platform_heights[platform.value][i] = current_heights[platform.value]
+    fod_platform_heights = _fod_platform_heights(
+        frames.fod_platforms, game_length)
 
   game = types.Game(
       stage=np.full([game_length], stage.value, dtype=np.uint8),
