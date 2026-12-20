@@ -282,6 +282,24 @@ class Batch(NamedTuple, tp.Generic[S]):
     )
 
 
+def align_replay_targets(frames: Frames, prefix_steps: int) -> Frames:
+  """Crop batch-major replay windows to share action targets across reaction delays.
+
+  A policy with D fewer delay steps starts its observations D steps later in
+  the same window. Its last U target actions and the chunk stride stay fixed.
+  Carry a reset in the cropped prefix over to the first retained observation.
+  """
+  if prefix_steps == 0:
+    return frames
+  if prefix_steps < 0 or prefix_steps >= frames.is_resetting.shape[1]:
+    raise ValueError('Replay prefix must leave at least one observation')
+  reset_prefix = np.any(frames.is_resetting[:, :prefix_steps + 1], axis=1)
+  cropped = utils.map_nt(lambda x: None if x is None else x[:, prefix_steps:], frames)
+  resetting = cropped.is_resetting.copy()
+  resetting[:, 0] |= reset_prefix
+  return cropped._replace(is_resetting=resetting)
+
+
 def delayed_frames(
     frames: Frames[S, Action],
     skip_delay: int,
@@ -398,6 +416,9 @@ class DatasetConfig:
   seed: int = 0
 
   wds_path: Optional[str] = None
+  rest_labels_dir: Optional[str] = None  # Sparse per-game Rest returns for Puff AWR.
+  replay_manifest: Optional[str] = None  # JSONL with pre-split ReplayInfo records.
+  sampling_seed: Optional[int] = None  # Deterministic replay windows for paired runs.
 
   @classmethod
   def characteristic_keys(cls):
@@ -414,6 +435,12 @@ class DatasetConfig:
       setattr(self, key, getattr(other, key))
 
   def validate(self):
+    if self.replay_manifest:
+      if any((self.dataset_path, self.meta_path, self.archive, self.data_dir, self.wds_path)):
+        raise ValueError('A replay manifest specifies its own input paths')
+      if not os.path.isfile(self.replay_manifest):
+        raise FileNotFoundError(self.replay_manifest)
+      return
     if self.dataset_path is not None:
       if self.data_dir is not None or self.meta_path is not None or self.archive is not None:
         logging.warning("dataset_path specified, ignoring data_dir, meta_path, and archive.")
@@ -615,6 +642,22 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
 def train_test_split(
     config: DatasetConfig,
 ) -> Tuple[List[ReplayInfo], List[ReplayInfo]]:
+  if config.replay_manifest:
+    config.validate()
+    splits = {'train': [], 'test': []}
+    assigned = {}
+    with open(config.replay_manifest) as stream:
+      for line in stream:
+        row = json.loads(line)
+        split, meta = row['split'], row['meta']
+        key = meta['slp_md5']
+        if assigned.setdefault(key, split) != split:
+          raise ValueError(f'Replay {key} occurs in multiple splits')
+        replay = ReplayMeta(**dict(meta, p0=PlayerMeta(**meta['p0']), p1=PlayerMeta(**meta['p1'])))
+        splits[split].append(ReplayInfo.init(row['path'], row['swap'], replay))
+    if not all(splits.values()):
+      raise ValueError('Expected training and test games in replay manifest')
+    return splits['train'], splits['test']
   replays = replays_from_meta(config)
 
   if len(replays) == 0:
@@ -801,7 +844,8 @@ class TrajectoryManager:
     self.rng = random.Random() if rng is None else rng
     self.game_filter = game_filter or (lambda _: True)
     self.observation_filter = observation_filter
-    self.reward_kwargs = reward_kwargs
+    self.reward_kwargs = dict(reward_kwargs)
+    self.rest_labels_dir = self.reward_kwargs.pop("rest_labels_dir", None)
     self.return_discount = return_discount
     self.encode_name = encode_name
 
@@ -819,7 +863,18 @@ class TrajectoryManager:
 
       break
 
-    self.reward = reward.compute_rewards(game, **self.reward_kwargs)
+    if self.rest_labels_dir:
+      with open(os.path.join(self.rest_labels_dir, info.meta.slp_md5 + '.json')) as stream:
+        labels = json.load(stream)
+      if (labels['frames'] != len(game.stage) or
+          info.meta.p0.character != melee.Character.JIGGLYPUFF.value or
+          info.meta.p1.character != labels['opponent']):
+        raise ValueError(f'Rest label perspective or frame count mismatch for {info.meta.slp_md5}')
+      self.reward = np.zeros(len(game.stage) - 1, dtype=np.float32)
+      for frame, value in labels['rewards']:
+        self.reward[frame - 1] += value
+    else:
+      self.reward = reward.compute_rewards(game, **self.reward_kwargs)
     if self.return_discount is None:
       self.returns = np.zeros_like(self.reward)
     else:
@@ -1580,6 +1635,9 @@ class SharedMemoryDataSource(AbstractDataSource):
     try:
       error = self._error_queue.get_nowait()
     except queue_lib.Empty:
+      for process in self._processes:
+        if process.exitcode is not None:
+          raise RuntimeError(f'Data worker {process.name} exited with code {process.exitcode}')
       return
     raise RuntimeError(f'Data worker failed:\n{error}')
 
@@ -1605,7 +1663,7 @@ class SharedMemoryDataSource(AbstractDataSource):
 
     slot = self._slot
     for event in self._written_events[slot]:
-      while not event.wait(timeout=60):
+      while not event.wait(timeout=2):
         self._check_errors()
       event.clear()
 
@@ -1871,11 +1929,14 @@ def build_sources(
 
   for split, split_replays, data_config in zip(
       SPLITS, train_and_test, [train_data_config, test_data_config]):
+    source_kwargs = dict(kwargs)
+    if dataset_config.sampling_seed is not None:
+      source_kwargs.setdefault('seed', dataset_config.sampling_seed + int(split == 'test'))
     sources[split] = make_source(
         replays=split_replays,
         name_map=name_map,
         **dataclasses.asdict(data_config),
-        **kwargs,
+        **source_kwargs,
     )
 
   return Sources(**sources, name_map=name_map)

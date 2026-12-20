@@ -290,10 +290,7 @@ def replace_nt(nt: T, path: list[str], value: tp.Any) -> T:
   return nt._replace(**{path[0]: replace_nt(getattr(nt, path[0]), path[1:], value)})
 
 def peek_deque(d: collections.deque[T], n: int) -> list[T]:
-  """Peek at the last n elements of a deque.
-
-  The deque pushes at the end and pops from the beginning.
-  """
+  """Return the next n values in right-pop order without consuming them."""
   if len(d) < n:
     raise ValueError(f'deque has insufficient elements, wanted {n} but only have {d}')
   items = [d.pop() for _ in range(n)]
@@ -523,18 +520,26 @@ class PrefetchIteratorMT(tp.Generic[T], tp.Iterator[T]):
   def __init__(self, iterator: tp.Iterator[T], buffer_size: int):
     self.queue = queue.Queue(maxsize=buffer_size)
     self.stop_requested = threading.Event()
+    self.finished = False
+
+    def publish(entry):
+      while not self.stop_requested.is_set():
+        try:
+          self.queue.put(entry, timeout=1)
+          return True
+        except queue.Full:
+          continue
+      return False
 
     def worker():
-      while not self.stop_requested.is_set():
-        item = next(iterator)
-
-        # Try to put data into the queue, but check for stop_requested
-        while not self.stop_requested.is_set():
-          try:
-            self.queue.put(item, timeout=1)
-            break
-          except queue.Full:
-            continue
+      try:
+        for item in iterator:
+          if not publish((True, item)) or self.stop_requested.is_set():
+            return
+      except BaseException as exc:
+        publish((False, exc))
+      else:
+        publish((False, None))
 
     self.thread = threading.Thread(target=worker, daemon=True)
     self.thread.start()
@@ -543,7 +548,22 @@ class PrefetchIteratorMT(tp.Generic[T], tp.Iterator[T]):
     return self
 
   def __next__(self) -> T:
-    return self.queue.get()
+    if self.finished:
+      raise StopIteration
+    while not self.stop_requested.is_set():
+      try:
+        has_item, value = self.queue.get(timeout=1)
+        break
+      except queue.Empty:
+        continue
+    else:
+      raise StopIteration
+    if has_item:
+      return value
+    self.finished = True
+    if value is not None:
+      raise value
+    raise StopIteration
 
   def stop(self):
     self.stop_requested.set()
