@@ -646,6 +646,9 @@ def train_test_split(
     config.validate()
     splits = {'train': [], 'test': []}
     assigned = {}
+    name_filter = create_name_filter(config.allowed_names, config.banned_names)
+    characters = _charset(chars_from_string(config.allowed_characters))
+    opponents = _charset(chars_from_string(config.allowed_opponents))
     with open(config.replay_manifest) as stream:
       for line in stream:
         row = json.loads(line)
@@ -654,7 +657,15 @@ def train_test_split(
         if assigned.setdefault(key, split) != split:
           raise ValueError(f'Replay {key} occurs in multiple splits')
         replay = ReplayMeta(**dict(meta, p0=PlayerMeta(**meta['p0']), p1=PlayerMeta(**meta['p1'])))
-        splits[split].append(ReplayInfo.init(row['path'], row['swap'], replay))
+        info = ReplayInfo.init(row['path'], row['swap'], replay)
+        # The selected port is p0 only after applying the manifest's swap.
+        p0, p1 = info.meta.p0, info.meta.p1
+        if (p0.character not in characters or p1.character not in opponents
+            or not name_filter(p0.name)
+            or (config.filter_opponent_name and not name_filter(p1.name))
+            or (config.with_ratings and not p0.has_rating)):
+          continue
+        splits[split].append(info)
     if not all(splits.values()):
       raise ValueError('Expected training and test games in replay manifest')
     return splits['train'], splits['test']

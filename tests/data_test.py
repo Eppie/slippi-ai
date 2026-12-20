@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import webdataset as wds
 import numpy as np
@@ -52,6 +53,25 @@ def test_prefetch_reports_worker_failure_and_exhaustion():
 
 
 class TrainTestSplitDatasetPathTest(unittest.TestCase):
+
+    def test_manifest_excludes_opt_outs_on_the_selected_port(self):
+        player = dict(character=1, name='Player')
+        excluded = dict(character=2, name='OptOut')
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, 'replays.jsonl')
+            with open(path, 'w') as stream:
+                for split in ('train', 'test'):
+                    for swap in (True, False):
+                        meta = dict(p0=excluded, p1=player, stage=3, slp_md5=split, zlib=True)
+                        row = dict(path=split, split=split, swap=swap, meta=meta)
+                        print(json.dumps(row), file=stream)
+            config = data.DatasetConfig(replay_manifest=path)
+            with mock.patch.object(data.nametags, 'BANNED_NAMES', {'OptOut'}):
+                train, test = data.train_test_split(config)
+                self.assertEqual([r.swap for r in train + test], [True, True])
+                config.filter_opponent_name = True
+                with self.assertRaisesRegex(ValueError, 'Expected training and test'):
+                    data.train_test_split(config)
 
     def test_manifest_respects_target_port_and_disjoint_splits(self):
         fox = dict(character=1, name='Fox generalist', has_rating=True, rating=3200.)
