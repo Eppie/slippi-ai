@@ -8,7 +8,7 @@ the shared `GameBatchBuffers`.
 
 import multiprocessing as mp
 from multiprocessing.process import BaseProcess
-from multiprocessing.synchronize import Event
+from multiprocessing.synchronize import Event, Semaphore
 import logging
 import queue
 import time
@@ -65,8 +65,32 @@ class MultiprocessSimEnvironment:
       max_frame_id: int = -1,
       data_dir: str | None = None,
       fake: bool = False,
+      seeds: tp.Sequence[int] | None = None,
+      stocks: tp.Sequence[int] | None = None,
+      interim_frames: tp.Sequence[int] = (),
+      rest_reward_port: int | None = None,
+      tipper_reward_port: int | None = None,
+      knee_reward_port: int | None = None,
+      capture_four_rest_wins: bool = False,
+      capture_four_tipper_wins: bool = False,
+      randomize_ports: bool = False,
+      rest_scripted_fox_di: bool = False,
+      rest_inactivity_grace: int | None = None,
+      rest_diagnostics: bool = False,
+      rest_safe_ko: bool = False,
+      rest_oracle_library: str | None = None,
+      rest_fox_min_di_degrees: float = 0.,
+      roster_opponent_port: int | None = None,
   ):
     self._num_envs = num_envs
+    if capture_four_rest_wins and (rest_reward_port is None or randomize_ports):
+      raise ValueError('Replay capture requires a fixed Puff port and Rest attribution')
+    if capture_four_tipper_wins and (tipper_reward_port is None or randomize_ports or max_frame_id < 0):
+      raise ValueError('Tipper capture needs a fixed Marth port and finite matches')
+    if seeds is not None and len(seeds) != num_envs:
+      raise ValueError('seeds must have one entry per environment')
+    if stocks is not None and len(stocks) != num_envs:
+      raise ValueError('stocks must have one entry per environment')
     self._inner_batch_size = inner_batch_size
     # A non-positive size would give num_workers <= 0, spawning no workers at
     # all. The barriers below iterate over per-worker events, so they'd pass
@@ -101,6 +125,13 @@ class MultiprocessSimEnvironment:
 
     self._misc_owner = SharedArrayOwner()
     self._episode_ids = self._misc_owner.array((self._num_envs,), np.int64)
+    self._rest_events = (None if all(p is None for p in (rest_reward_port, tipper_reward_port, knee_reward_port)) else
+                         self._misc_owner.array((self._env_runahead, num_envs), np.uint32))
+    # Wanted opponent character per lane (-1: keep); workers read it when a game ends.
+    self.opponent_requests = (None if roster_opponent_port is None else
+                              self._misc_owner.array((self._num_envs,), np.int16))
+    if self.opponent_requests is not None:
+      self.opponent_requests[:] = -1
 
     # Parent sets the target trajectory frame before releasing workers. Workers
     # fill their shard of that frame, then parent marks it current after the
@@ -123,11 +154,14 @@ class MultiprocessSimEnvironment:
         [self._context.Event() for _ in range(self._num_workers)]
         for _ in range(self._env_runahead)
     ]
-    self._action_written_events = [
-        [self._context.Event() for _ in range(self._num_workers)]
+    # Actions use semaphores rather than Events: Event.set() takes the
+    # condition lock and wakes waiters synchronously (~100us per worker with
+    # a waiter), which at 32 workers was 3ms per frame on the rollout thread.
+    # Semaphore.release() is a single sem_post.
+    self._action_written_sems = [
+        [self._context.Semaphore(0) for _ in range(self._num_workers)]
         for _ in range(self._env_runahead)
     ]
-    # TODO: try using events or semaphores instead of barriers?
     self._stop_event = self._context.Event()
     self._completed_queue = self._context.Queue()
     self._error_queue = self._context.Queue()
@@ -140,7 +174,7 @@ class MultiprocessSimEnvironment:
       stop = start + self._inner_batch_size
 
       obs_events = [event[worker_id] for event in self._obs_written_events]
-      action_events = [event[worker_id] for event in self._action_written_events]
+      action_sems = [sem[worker_id] for sem in self._action_written_sems]
 
       process = self._context.Process(
           target=_worker_main,
@@ -154,13 +188,29 @@ class MultiprocessSimEnvironment:
               stages=stage[start:stop],
               env_runahead=self._env_runahead,
               max_frame_id=max_frame_id,
+              interim_frames=interim_frames,
+              rest_reward_port=rest_reward_port,
+              tipper_reward_port=tipper_reward_port,
+              knee_reward_port=knee_reward_port,
+              capture_four_rest_wins=capture_four_rest_wins,
+              capture_four_tipper_wins=capture_four_tipper_wins,
+              randomize_ports=randomize_ports,
+              rest_scripted_fox_di=rest_scripted_fox_di,
+              rest_inactivity_grace=rest_inactivity_grace,
+              rest_diagnostics=rest_diagnostics,
+              rest_safe_ko=rest_safe_ko,
+              rest_oracle_library=rest_oracle_library,
+              rest_fox_min_di_degrees=rest_fox_min_di_degrees,
+              roster_opponent_port=roster_opponent_port,
               data_dir=data_dir,
               fake=fake,
+              seeds=None if seeds is None else seeds[start:stop],
+              stocks=4 if stocks is None else stocks[start:stop],
               obs_specs=self._obs_alloc.specs,
               action_specs=self._action_alloc.specs,
               misc_specs=self._misc_owner.specs,
               obs_written_events=obs_events,
-              action_written_events=action_events,
+              action_written_sems=action_sems,
               stop_event=self._stop_event,
               completed_queue=self._completed_queue,
               error_queue=self._error_queue,
@@ -176,9 +226,9 @@ class MultiprocessSimEnvironment:
     self._closed = True
     self._stop_event.set()
     # free the workers from blocking on actions
-    for events in self._action_written_events:
-      for event in events:
-        event.set()
+    for sems in self._action_written_sems:
+      for sem in sems:
+        sem.release()
     for process in self._processes:
       _safe_close(process)
     self._obs_alloc.close()
@@ -226,6 +276,8 @@ class MultiprocessSimEnvironment:
     self._wait_obs_written(self._obs_index, clear=True)
 
     game_batch = self._obs_buffer.slots[self._obs_index]
+    if self._rest_events is not None:
+      self.current_rest_events = self._rest_events[self._obs_index]
     self._obs_index = (self._obs_index + 1) % self._env_runahead
     return game_batch
 
@@ -242,8 +294,8 @@ class MultiprocessSimEnvironment:
           lambda src, dst: _copy_into_slice(src, dst, player_slice),
           controller, self._action_buffer.slots[self._action_index])
 
-    for event in self._action_written_events[self._action_index]:
-      event.set()
+    for sem in self._action_written_sems[self._action_index]:
+      sem.release()
 
     self._action_index = (self._action_index + 1) % self._env_runahead
 
@@ -252,6 +304,8 @@ class MultiprocessSimEnvironment:
       raise RuntimeError('no observations available')
     # Don't clear the events so that a subsequent pop() also completes.
     self._wait_obs_written(self._obs_index, clear=False)
+    if self._rest_events is not None:
+      self.current_rest_events = self._rest_events[self._obs_index]
     return self._obs_buffer.slots[self._obs_index]
 
   def active_games(self) -> list[dict[str, int | str]]:
@@ -291,13 +345,29 @@ def _worker_main(
     stages: tp.Sequence[melee.Stage],
     env_runahead: int,
     max_frame_id: int,
+    interim_frames: tp.Sequence[int],
+    rest_reward_port: int | None,
+    tipper_reward_port: int | None,
+    knee_reward_port: int | None,
+    capture_four_rest_wins: bool,
+    capture_four_tipper_wins: bool,
+    randomize_ports: bool,
+    rest_scripted_fox_di: bool,
+    rest_inactivity_grace: int | None,
+    rest_diagnostics: bool,
+    rest_safe_ko: bool,
+    rest_oracle_library: str | None,
+    rest_fox_min_di_degrees: float,
+    roster_opponent_port: int | None,
     data_dir: str | None,
     fake: bool,
+    seeds: tp.Sequence[int] | None,
+    stocks: int | tp.Sequence[int],
     obs_specs: GameBatch,
     action_specs: Controller,
     misc_specs: tp.Sequence[SharedArraySpec],
     obs_written_events: list[Event],
-    action_written_events: list[Event],
+    action_written_sems: list[Semaphore],
     stop_event: Event,
     completed_queue: mp.Queue,
     error_queue: mp.Queue,
@@ -316,18 +386,38 @@ def _worker_main(
 
     action_buffer = trajectory_buffer_from_struct(action_alloc.arrays)
     assert len(action_buffer) == env_runahead
-    assert len(action_written_events) == env_runahead
+    assert len(action_written_sems) == env_runahead
 
     episode_ids = misc_attacher.array((total_envs,), np.int64)
+    rest_events = (None if all(p is None for p in (rest_reward_port, tipper_reward_port, knee_reward_port)) else
+                   misc_attacher.array((env_runahead, total_envs), np.uint32))
+    opponent_requests = (None if roster_opponent_port is None else
+                         misc_attacher.array((total_envs,), np.int16))
     env = sim_env.SimBatchedEnvironment(
         num_envs=batch_size,
         players=players,
         stage=stages,
         max_frame_id=max_frame_id,
+        interim_frames=interim_frames,
+        rest_reward_port=rest_reward_port,
+        tipper_reward_port=tipper_reward_port,
+        knee_reward_port=knee_reward_port,
+        randomize_ports=randomize_ports,
+        rest_scripted_fox_di=rest_scripted_fox_di,
+        rest_inactivity_grace=rest_inactivity_grace,
+        rest_diagnostics=rest_diagnostics,
+        rest_safe_ko=rest_safe_ko,
+        rest_oracle_library=rest_oracle_library,
+        rest_fox_min_di_degrees=rest_fox_min_di_degrees,
+        roster_opponent_port=roster_opponent_port,
+        opponent_requests=(None if opponent_requests is None else
+                           opponent_requests[offset:offset + batch_size]),
         data_dir=data_dir,
         fake=fake,
         # Seed matches by global env index so sharding doesn't change games.
         seed_offset=offset,
+        seeds=seeds,
+        stocks=stocks,
     )
     env_slice = slice(offset, offset + batch_size)
     p1_slice = env_slice
@@ -339,6 +429,14 @@ def _worker_main(
     # first policy inference sees valid observations.
     local_reset = np.ones(batch_size, dtype=np.bool_)
     episode_ids[env_slice] = 0
+    inputs = [] if capture_four_rest_wins else None
+    wanted_stages = {stage.name for stage in stages} if capture_four_rest_wins or capture_four_tipper_wins else set()
+    tape_ring = None
+    tape_index = 0
+    if capture_four_tipper_wins:
+      pads = env._env._input_storage
+      tape_ring = np.empty((max_frame_id + 123, *pads.shape), pads.dtype)
+    first_games_left = batch_size
 
     index = 0
 
@@ -351,14 +449,15 @@ def _worker_main(
           env_slice=env_slice,
       )
       # Notify the parent env that obs have been written
+      if rest_events is not None:
+        rest_events[index, env_slice] = env.finish_tracker.events
       obs_written_events[index].set()
 
       # The parent has already copied actions into shared_action. This worker
       # consumes only its port-1 and port-2 slices, steps its local EnvBatch, and
       # writes results back into the same global GameBatch buffers.
 
-      action_written_events[index].wait()
-      action_written_events[index].clear()
+      action_written_sems[index].acquire()
 
       if stop_event.is_set():
         break
@@ -371,6 +470,33 @@ def _worker_main(
 
       episode_ids[env_slice] = env.episode_ids
       completed_games = env.pop_completed_games()
+      if tape_ring is not None:
+        tape_ring[tape_index] = env._env._input_storage
+        tape_index = (tape_index + 1) % len(tape_ring)
+        for game in completed_games:
+          if (game['stage'] in wanted_stages and game['stockout'] and game['tipper_kos'] == 4
+              and game['winner_port'] == tipper_reward_port and game['starting_stocks'] == 4):
+            # The reset frame belongs to neither match. Take exactly the
+            # input frames since this individual lane's most recent reset.
+            assert 0 < game['frames'] <= len(tape_ring)
+            indices = np.arange(tape_index - game['frames'], tape_index) % len(tape_ring)
+            game['replay_inputs'] = tape_ring[indices, game['env_id']]
+            wanted_stages.remove(game['stage'])
+        if not wanted_stages:
+          tape_ring = None
+      if inputs is not None:
+        inputs.append(env._env._input_storage.copy())
+        for game in completed_games:
+          if game['episode_id'] != 0:
+            continue
+          first_games_left -= 1
+          if (game['stage'] in wanted_stages and game['stockout'] and
+              game['winner_port'] == rest_reward_port and game['rest_kos'] == 4):
+            assert len(inputs) == game['frames']
+            game['replay_inputs'] = np.stack([pads[game['env_id']] for pads in inputs])
+            wanted_stages.remove(game['stage'])
+        if first_games_left == 0 or not wanted_stages:
+          inputs = None
       if completed_games:
         for game in completed_games:
           game['env_id'] += offset

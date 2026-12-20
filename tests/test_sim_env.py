@@ -14,8 +14,189 @@ from slippi_ai.types import Items
 
 class SimEnvTest(unittest.TestCase):
 
+  def test_random_ports_control_physical_fighters_and_redraw_on_reset(self):
+    n = 8
+    env = sim_env.SimBatchedEnvironment(n, players={1: dolphin.AI(melee.Character.JIGGLYPUFF),
+        2: dolphin.AI(melee.Character.FOX)}, seeds=list(range(n)), max_frame_id=1,
+        randomize_ports=True, rest_reward_port=1)
+    try:
+      native = env._env
+      lanes = np.arange(n)
+      def physical_puff():
+        return native.current_frame['slots']['source_player'][:, 0].copy()
+      first = physical_puff()
+      self.assertEqual(set(first), {0, 1})
+      configs = native.match_config_view['players']
+      np.testing.assert_equal(configs['character'][lanes,first], 15)
+      controllers = {p: sim_env.neutral_controllers(n) for p in (1, 2)}
+      controllers[1].main_stick.x[:] = 1.
+      controllers[2].buttons.B[:] = True
+      for step in range(124):
+        pads = native.current_action_frame['players']
+        reset = env.advance(controllers)
+        self.assertFalse(reset.any())
+        np.testing.assert_equal(physical_puff(), first)
+        np.testing.assert_equal(pads['main_stick_x'][lanes,first], 1.)
+        np.testing.assert_equal(pads['buttons']['B'][lanes,1-first], 1)
+      games = env.pop_completed_games()
+      self.assertEqual([(g['env_id'],g['puff_port']) for g in games], list(zip(lanes,first+1)))
+      self.assertTrue(env.advance(controllers).all())
+      following = physical_puff()
+      self.assertTrue(np.any(first != following))
+      for _ in range(3):
+        env.reset([1, 4])
+        np.testing.assert_equal(physical_puff()[[0,2,3,5,6,7]], following[[0,2,3,5,6,7]])
+        np.testing.assert_equal(env.current_state().gamestates[1].p0.character, 15)
+        env.write_current_game(env.game_batch_buffers)
+        state = env.game_batch_buffers.game
+        np.testing.assert_equal(state.p0.character[:n], 15)
+        np.testing.assert_equal(state.p0.character[n:], 1)
+        np.testing.assert_equal(state.p0.x[:n], native.current_frame['slots']['pos_x'][:,0])
+    finally:
+      env.stop()
+
   def _sim_env(self, *args, **kwargs):
     return sim_env.CompatSimBatchedEnvironment(*args, **kwargs)
+
+  def test_interim_stock_scores_match_independently_terminated_games(self):
+    from slippi_ai.jax.rl import evaluation
+    cutoffs = (333, 800, 1600)
+
+    def play(frames, interim_frames=()):
+      env = sim_env.SimBatchedEnvironment(
+          2, players={p: dolphin.AI(melee.Character.FOX) for p in (1, 2)},
+          stage=melee.Stage.FINAL_DESTINATION, seeds=[51, 52],
+          max_frame_id=frames-123, interim_frames=interim_frames)
+      controllers = {p: sim_env.neutral_controllers(2) for p in (1, 2)}
+      controllers[2].main_stick.x[0] = 1.  # One Fox walks off. The other lane times out.
+      try:
+        for _ in range(frames):
+          env.advance(controllers)
+        return {g['env_id']: g for g in env.pop_completed_games() if g['episode_id'] == 0}
+      finally:
+        env.stop()
+
+    full = play(2400, cutoffs)
+    plain = play(2400)
+    self.assertEqual(set(full), {0, 1})
+    self.assertLess(full[0]['frames'], max(cutoffs))
+    self.assertEqual(full[1]['frames'], 2400)
+    for lane, game in full.items():
+      self.assertEqual({k:v for k,v in game.items() if k != 'interim_scores'}, plain[lane])
+    for cutoff in cutoffs:
+      short = play(cutoff)
+      for lane, game in full.items():
+        for port in (1, 2):
+          observed = evaluation.score_at_frames(game, port, 4, [cutoff])[str(cutoff)]
+          expected = short[lane]
+          for field in ('frames', 'stocks', 'percents', 'winner_port'):
+            self.assertEqual(observed[field], expected[field])
+          self.assertEqual(observed['nsm'], evaluation.score_game(expected, port)['nsm'])
+
+  def test_native_pre_frames_match_dolphin_during_peach_down_smash(self):
+    import os
+    import melee_sim
+    from slippi_ai.sim_env.slp_writer import SlpWriter
+
+    # Physical inputs start at frame -122. The reference bytes come from
+    # Slippi Dolphin 3.5.1 replaying these inputs with resync disabled.
+    path = os.environ.get('SLIPPI_PEACH_TECH_FIXTURE')
+    if not path:
+      self.skipTest('Set SLIPPI_PEACH_TECH_FIXTURE to the local Dolphin comparison fixture')
+    with np.load(path) as fixture:
+      inputs = fixture['inputs']
+      reference = fixture['reference']
+    config = melee_sim.MatchConfig(
+        stage=melee_sim.Stage.FINAL_DESTINATION, seed=87181106,
+        players=tuple(melee_sim.PlayerConfig(character=character.value)
+                      for character in (melee.Character.PEACH, melee.Character.FOX)),
+        ucf_cardinals_1_0_enabled=False)
+    with melee_sim.EnvBatch(1, length=len(inputs) + 1, action_format='raw',
+                            record_pre_frames=True) as env:
+      env.configure_matches([config])
+      env.reset_all()
+      for index, controllers in enumerate(inputs):
+        frame = index - 122
+        env.raw_action_view[index, 0]['players'][:2] = controllers
+        env.step()
+        if frame >= 727:
+          snapshot = env.replay_pre_frames[0]['leaders'][1]
+          self.assertTrue(snapshot['present'])
+          event = SlpWriter._pre_frame(frame, 1, 0, snapshot)
+          # RNG, action state, x/y, facing, and percent at the recording hook.
+          self.assertEqual(event[7:25] + event[60:64],
+                           reference[frame - 727].tobytes(), f'frame {frame}')
+      self.assertEqual(frame, 760)
+
+  def test_replay_writes_fountain_platform_moves_only_on_fountain(self):
+    from pathlib import Path
+    import tempfile
+    import peppi_py
+    from scripts.sim_replay import _slot_rows
+    from slippi_ai.sim_env import slp_writer
+    from slippi_db.parse_peppi import _fod_platform_heights
+
+    heights = [(28., 20.), (29., 20.), (29., 21.), (29., 21.), (30., 22.)]
+    env = self._sim_env(1, stage=melee.Stage.FOUNTAIN_OF_DREAMS, record_pre_frames=True)
+    try:
+      raw = env._env.current_frame
+      slots = _slot_rows(raw)
+      pre = env._env.replay_pre_frames[0]
+      for stage in (slp_writer.FOD_STAGE_ID, 31):  # Battlefield is external stage 31.
+        writer = slp_writer.SlpWriter(stage, [slp_writer.PlayerSpec(1)] * 2, gecko_list=bytes(8))
+        platforms = raw['stage']['fod_platforms'][0].copy()
+        for frame, (right, left) in enumerate(heights, start=-123):
+          platforms['right'], platforms['left'] = right, left
+          writer.write_frame(frame, 0, pre, slots, fod_platforms=platforms)
+        with tempfile.TemporaryDirectory() as directory:
+          dest = Path(directory) / 'platforms.slp'
+          writer.save(str(dest), 2, [0, 1])
+          moves = peppi_py.read_slippi(str(dest)).frames.fod_platforms
+        if stage == slp_writer.FOD_STAGE_ID:
+          self.assertEqual(moves.platform.flatten().to_pylist(), [0, 1, 0, 1])
+          np.testing.assert_array_equal(
+              np.stack(_fod_platform_heights(moves, len(heights)), axis=1), heights)
+        else:
+          self.assertTrue(moves is None or len(moves.platform.flatten()) == 0)
+    finally:
+      env.stop()
+
+  def test_native_ice_climbers_follower_on_both_ports_and_disappearance(self):
+    fox = dolphin.AI(melee.Character.FOX)
+    climbers = dolphin.AI(melee.Character.POPO)
+    env = self._sim_env(3, players=[{1: fox, 2: climbers}, {1: climbers, 2: fox}, {1: fox, 2: fox}])
+    try:
+      frame = env._env.current_frame.copy()
+      padded = env.game_batch_buffers
+      zero = np.zeros(3, dtype=np.bool_)
+      controllers = {p: sim_env.neutral_controllers(3) for p in (1, 2)}
+      padded.fill(frame, zero, controllers)
+      for port in (1, 2):
+        game = observations.game_for_port(frame, port, controllers)
+        target = slice(3 * (port - 1), 3 * port)
+        for name, source in [('p0', port - 1), ('p1', 2 - port)]:
+          raw = frame['followers'][:, source]
+          nana = getattr(game, name).nana
+          expected = [False, True, False] if source == 0 else [True, False, False]
+          np.testing.assert_array_equal(nana.exists, expected)
+          np.testing.assert_array_equal(nana.character, raw['char_id'])
+          np.testing.assert_array_equal(nana.x, raw['pos_x'])
+          jax.tree.map(np.testing.assert_array_equal, nana,
+                       jax.tree.map(lambda a: a[target], getattr(padded.game, name).nana))
+      # Reuse a previously occupied buffer slice. Even stale native fields on
+      # an absent follower must be zero in the policy observations.
+      sleeping = frame[:1].copy()
+      sleeping['followers']['present'] = 0
+      padded.fill_slice(sleeping, zero[:1], slice(0, 1))
+      for a in padded.game.p1.nana:
+        self.assertEqual(a[0], 0)
+      for a in padded.game.p0.nana:
+        self.assertEqual(a[3], 0)
+      self.assertTrue(padded.game.p0.nana.exists[1])
+      padded.fill(frame, zero, controllers)
+      self.assertTrue(padded.game.p1.nana.exists[0])
+    finally:
+      env.stop()
 
   def test_current_state_and_step_match_existing_game_shape(self):
     env = self._sim_env(
@@ -301,6 +482,15 @@ class SimEnvTest(unittest.TestCase):
       env.stop()
 
   def test_multiprocess_env_matches_single_process_steps(self):
+    self._check_multiprocess_steps()
+
+  def test_explicit_seeds_match_across_shards_and_resets(self):
+    self._check_multiprocess_steps(seeds=[101, 17, 101, 1048576])
+
+  def test_random_ports_match_across_shards_and_resets(self):
+    self._check_multiprocess_steps(seeds=[101, 17, 101, 1048576], randomize_ports=True)
+
+  def _check_multiprocess_steps(self, seeds=None, randomize_ports=False):
     players = [
         {
             1: dolphin.AI(melee.Character.FOX),
@@ -325,16 +515,24 @@ class SimEnvTest(unittest.TestCase):
         melee.Stage.YOSHIS_STORY,
         melee.Stage.POKEMON_STADIUM,
     ]
+    if seeds is not None:
+      # Place a follower on opposite ports in each shared-memory shard.
+      players[1][1] = dolphin.AI(melee.Character.POPO)
+      players[2][2] = dolphin.AI(melee.Character.POPO)
     # max_frame_id=0 ends every game after 123 steps, so the run covers a
     # synchronized auto-reset. The long horizon also covers stage-item RNG,
     # which only matches across shardings because match seeds are derived from
     # global env indices.
+    stocks = [4, 1, 1, 4] if randomize_ports else [4] * 4
     single = sim_env.AsyncSimBatchedEnvironment(
         num_envs=4,
         players=players,
         stage=stages,
         frame_buffer_length=16,
         max_frame_id=0,
+        seeds=seeds,
+        stocks=stocks,
+        randomize_ports=randomize_ports,
     )
     multi = sim_env.MultiprocessSimEnvironment(
         num_envs=4,
@@ -342,6 +540,9 @@ class SimEnvTest(unittest.TestCase):
         players=players,
         stage=stages,
         max_frame_id=0,
+        seeds=seeds,
+        stocks=stocks,
+        randomize_ports=randomize_ports,
     )
     try:
       # Distinct per-env and per-port inputs so the two backends can't agree
@@ -359,7 +560,11 @@ class SimEnvTest(unittest.TestCase):
       # unlinks, which segfaults pytest's failure reporting.
       snap = lambda batch: jax.tree.map(np.copy, batch)
 
-      _assert_game_batch_equal(snap(multi.pop()), snap(single.pop()))
+      initial = snap(multi.pop())
+      _assert_game_batch_equal(initial, snap(single.pop()))
+      if seeds is not None:
+        np.testing.assert_array_equal(initial.game.p0.nana.exists,
+                                      [False, True, False, False, False, False, True, False])
       reset_steps = 0
       for _ in range(125):
         single.push(controllers)
@@ -369,8 +574,10 @@ class SimEnvTest(unittest.TestCase):
         if np.any(single_batch.needs_reset):
           reset_steps += 1
       self.assertEqual(reset_steps, 1)
-      self.assertEqual(len(single.pop_completed_games()), 4)
-      self.assertEqual(len(multi.pop_completed_games()), 4)
+      for environment in (single, multi):
+        games = sorted(environment.pop_completed_games(), key=lambda g: g['env_id'])
+        self.assertEqual([g['starting_stocks'] for g in games], stocks)
+        self.assertEqual([tuple(g['stocks']) for g in games], [(s, s) for s in stocks])
     finally:
       single.stop()
       multi.stop()

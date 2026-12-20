@@ -17,7 +17,7 @@ import numpy as np
 from slippi_ai import utils
 
 from slippi_ai.types import (
-    Buttons, Controller, FoDPlatforms, Game, Item, Items, Nana, Player, Randall,
+    MAX_ITEMS, Buttons, Controller, FoDPlatforms, Game, Item, Items, Nana, Player, Randall,
     reify_tuple_type
 )
 
@@ -67,9 +67,11 @@ def game_for_port(
     frame: FrameView,
     port: int,
     controllers: tp.Mapping[int, Controller],
+    *,
+    role_ordered: bool = False,
 ) -> Game:
   """Build the ordinary port-keyed Game view used by EnvOutput."""
-  slots_by_source = _slots_by_source(frame['slots'])
+  indices = (0, 1) if role_ordered else _slot_indices_by_source(frame['slots'])
   self_source = port - 1
   opponent_source = 1 - self_source
   opponent_port = 1 if port == 2 else 2
@@ -77,20 +79,33 @@ def game_for_port(
   stage = np.zeros(frame['stage_id'].shape, dtype=np.uint8)
   for sim_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
     stage[frame['stage_id'] == sim_stage] = melee_stage
+  def player(source, controller):
+    index = indices[source]
+    follower = frame['followers'][:, index] if 'followers' in frame.dtype.names else None
+    return player_from_slot(frame['slots'][:, index], controller, follower)
   return Game(
-      p0=player_from_slot(slots_by_source[self_source], controllers[port]),
-      p1=player_from_slot(slots_by_source[opponent_source], controllers[opponent_port]),
+      p0=player(self_source, controllers[port]),
+      p1=player(opponent_source, controllers[opponent_port]),
       stage=stage,
       randall=Randall(
           x=frame['stage']['randall']['x'].astype(np.float32, copy=True),
           y=frame['stage']['randall']['y'].astype(np.float32, copy=True),
       ),
       fod_platforms=FoDPlatforms(
-          left=np.zeros(batch_size, dtype=np.float32),
-          right=np.zeros(batch_size, dtype=np.float32),
+          left=_fod_heights(frame, stage, 'left'),
+          right=_fod_heights(frame, stage, 'right'),
       ),
       items=items_from_frame(frame['items']),
   )
+
+
+_FOD_STAGE_ID = melee.Stage.FOUNTAIN_OF_DREAMS.value
+
+def _fod_heights(frame: FrameView, melee_stage: np.ndarray, side: str) -> np.ndarray:
+  """Platform heights as the replay parser reports them: real on FoD, else 0."""
+  heights = frame['stage']['fod_platforms'][side].astype(np.float32, copy=True)
+  heights[melee_stage != _FOD_STAGE_ID] = 0
+  return heights
 
 
 def copy_controller_slice(dst: Controller, src: Controller, target: slice):
@@ -103,9 +118,8 @@ def copy_controller_slice(dst: Controller, src: Controller, target: slice):
     getattr(dst.buttons, name)[target] = getattr(src.buttons, name)
 
 
-def player_from_slot(slot: PlayerSlotView, controller: Controller) -> Player:
-  """Convert one melee_sim source-player slot into a policy-facing Player."""
-  return Player(
+def _fighter_arrays(slot: PlayerSlotView) -> PlayerArrays:
+  return dict(
       percent=slot['percent'].clip(0, np.iinfo(np.uint16).max).astype(np.uint16),
       facing=slot['facing'].astype(np.bool_, copy=True),
       x=slot['pos_x'].astype(np.float32, copy=True),
@@ -115,10 +129,20 @@ def player_from_slot(slot: PlayerSlotView, controller: Controller) -> Player:
       character=slot['char_id'].astype(np.uint8, copy=True),
       jumps_left=_libmelee_jumps_left(slot),
       shield_strength=slot['shield_hp'].astype(np.float32, copy=True),
-      on_ground=slot['on_ground'].astype(np.bool_, copy=True),
-      controller=controller,
-      nana=_empty_nana(slot.shape[0]),
-  )
+      on_ground=slot['on_ground'].astype(np.bool_, copy=True))
+
+
+def player_from_slot(slot: PlayerSlotView, controller: Controller, follower: PlayerSlotView | None = None) -> Player:
+  """Convert one native leader and its paired follower into a Player."""
+  if follower is None or not follower['present'].any():
+    nana = _empty_nana(slot.shape[0])
+  else:
+    exists = follower['present'].astype(np.bool_)
+    fields = _fighter_arrays(follower)
+    for values in fields.values():
+      values[~exists] = 0
+    nana = Nana(exists=exists, **fields)
+  return Player(**_fighter_arrays(slot), controller=controller, nana=nana)
 
 
 def items_from_frame(items: ItemsView) -> Items:
@@ -136,14 +160,14 @@ def items_from_frame(items: ItemsView) -> Items:
   })
 
 
-def _slots_by_source(slots: SlotsView) -> dict[int, PlayerSlotView]:
+def _slot_indices_by_source(slots: SlotsView) -> dict[int, int]:
   result = {}
   for i in range(slots.shape[1]):
-    if not np.any(slots[:, i]['present']):
-      continue
+    # The sim retains the source ID, character and stocks while a fighter is
+    # absent on its terminal frame. Only unused roster slots have ID 255.
     source = slots[:, i]['source_player']
-    if np.all(source == source[0]):
-      result[int(source[0])] = slots[:, i]
+    if source[0] in (0, 1) and np.all(source == source[0]):
+      result[int(source[0])] = i
   if 0 not in result or 1 not in result:
     raise RuntimeError('melee_sim gamestate did not contain source players 0 and 1')
   return result
@@ -182,6 +206,59 @@ def _libmelee_jumps_left(slot: PlayerSlotView) -> np.ndarray:
   airborne_with_ground_jump_available = (np.asarray(slot['on_ground']) == 0) & (raw > 1)
   values = np.where(airborne_with_ground_jump_available, raw - 1, raw)
   return np.maximum(values, 0).astype(np.uint8)
+
+
+class ItemSlotAssigner:
+  """Per-env policy item-slot assignment matching the replay parser.
+
+  slippi_db.parsing_utils.ItemAssigner gives each item (keyed by its Slippi
+  spawn id) a fixed slot for its lifetime, handing new items the most recently
+  freed slot, else the lowest never-used one. The flat item embedding is slot
+  order sensitive, so the sim has to reproduce that allocator exactly rather
+  than sort by type.
+  """
+
+  def __init__(self, num_slots: int = MAX_ITEMS):
+    self._num_slots = num_slots
+    self.reset()
+
+  def reset(self):
+    self._assignments: dict[int, int] = {}
+    self._free_slots = list(reversed(range(self._num_slots)))
+    self._last_ids: tp.Optional[tuple[int, ...]] = None
+    self._last_order = np.full(self._num_slots, -1, dtype=np.int16)
+
+  def order(self, items: ItemsView) -> np.ndarray:
+    """Maps policy slot -> native slot index for one env's frame, -1 if empty.
+
+    `items` is the [num_native_slots] structured row for one env.
+    """
+    native_ids = np.flatnonzero(items['exists'])
+    ids = tuple(int(x) for x in items['spawn_id'][native_ids])
+    if ids == self._last_ids:
+      return self._last_order
+
+    ids_set = set(ids)
+    for item_id in list(self._assignments):
+      if item_id not in ids_set:
+        self._free_slots.append(self._assignments.pop(item_id))
+
+    order = np.full(self._num_slots, -1, dtype=np.int16)
+    for native_index, item_id in zip(native_ids, ids):
+      slot = self._assignments.get(item_id)
+      if slot is None:
+        slot = self._free_slots.pop()
+        self._assignments[item_id] = slot
+      order[slot] = native_index
+
+    self._last_ids = ids
+    self._last_order = order
+    return order
+
+
+def item_order(assigners: tp.Sequence[ItemSlotAssigner], items: ItemsView) -> np.ndarray:
+  """Stack per-env slot orders into a [batch, num_slots] index array."""
+  return np.stack([a.order(items[i]) for i, a in enumerate(assigners)], axis=0)
 
 
 def _canonical_items(items: ItemsView) -> ItemsView:
@@ -224,11 +301,9 @@ class GameBatchBuffer:
     self.num_envs, r = divmod(num_players, 2)
     assert r == 0
 
-    # The sim doesn't support Ice Climbers, so nana fields are never filled;
-    # zero them once rather than serving uninitialized memory.
-    for player in (self.game.p0, self.game.p1):
-      for leaf in jax.tree.leaves(player.nana):
-        leaf[:] = 0
+    # Each process owns only its slice of a shared GameBatchBuffer. Clear
+    # absent followers on the first write to that slice, and after they leave.
+    self._empty_followers = np.zeros((2, self.num_envs), dtype=np.bool_)
 
   def fill(
       self,
@@ -244,6 +319,8 @@ class GameBatchBuffer:
       needs_reset: np.ndarray,
       env_slice: slice,
       controllers: tp.Mapping[int, Controller] | None = None,
+      item_order: np.ndarray | None = None,
+      role_ordered: bool = False,
   ):
     # TODO: we should try to reuse the the native env's own time-major buffers
 
@@ -259,13 +336,33 @@ class GameBatchBuffer:
     self.needs_reset[first] = needs_reset
     self.needs_reset[second] = needs_reset
 
-    slots_by_source = _slots_by_source(frame['slots'])
-    src0 = slots_by_source[0]
-    src1 = slots_by_source[1]
+    indices = (0, 1) if role_ordered else _slot_indices_by_source(frame['slots'])
+    src0 = frame['slots'][:, indices[0]]
+    src1 = frame['slots'][:, indices[1]]
     self._fill_player(self.game.p0, first, src0)
     self._fill_player(self.game.p0, second, src1)
     self._fill_player(self.game.p1, first, src1)
     self._fill_player(self.game.p1, second, src0)
+    followers = frame['followers'] if 'followers' in frame.dtype.names else None
+    for source, own, other in ((0, self.game.p0.nana, self.game.p1.nana),
+                               (1, self.game.p1.nana, self.game.p0.nana)):
+      follower = followers[:, indices[source]] if followers is not None else None
+      known_empty = self._empty_followers[source, first]
+      if follower is None or not follower['present'].any():
+        if not known_empty.all():
+          for left, right in zip(own, other):
+            left[first] = 0
+            right[second] = 0
+          known_empty[:] = True
+      else:
+        exists = follower['present'].astype(np.bool_)
+        self._fill_player(own, first, follower)
+        own.exists[first] = exists
+        known_empty[:] = ~exists
+        for left, right in zip(own, other):
+          view = left[first]
+          view[known_empty] = 0
+          right[second] = view
     if controllers is not None:
       # Controller history is perspective-local: p0 sees its own previous
       # controller and p1 sees the opponent's previous controller.
@@ -276,10 +373,10 @@ class GameBatchBuffer:
 
     self._fill_stage_like(frame, first)
     self._fill_stage_like(frame, second)
-    self._fill_items(frame['items'], first)
-    self._fill_items(frame['items'], second)
+    self._fill_items(frame['items'], first, item_order)
+    self._fill_items(frame['items'], second, item_order)
 
-  def _fill_player(self, dst: Player, target: slice, slot: PlayerSlotView):
+  def _fill_player(self, dst: Player | Nana, target: slice, slot: PlayerSlotView):
     # percent_tmp = self._percent_tmp[:slot.shape[0]]
     np.clip(slot['percent'], 0, np.iinfo(np.uint16).max, out=dst.percent[target], casting='unsafe')
     # dst['percent'][target] = percent_tmp
@@ -300,18 +397,43 @@ class GameBatchBuffer:
       stage[frame['stage_id'] == sim_stage] = melee_stage
     self.game.randall.x[target] = frame['stage']['randall']['x']
     self.game.randall.y[target] = frame['stage']['randall']['y']
-    self.game.fod_platforms.left[target] = 0
-    self.game.fod_platforms.right[target] = 0
+    self.game.fod_platforms.left[target] = _fod_heights(frame, stage, 'left')
+    self.game.fod_platforms.right[target] = _fod_heights(frame, stage, 'right')
 
-  def _fill_items(self, items: ItemsView, target: slice):
-    items = _canonical_items(items)
+  def _fill_items(
+      self,
+      items: ItemsView,
+      target: slice,
+      item_order: np.ndarray | None = None,
+  ):
+    """Fill policy item slots.
+
+    With `item_order` (see ItemSlotAssigner) slots follow the replay parser's
+    allocator and empty slots are zeroed like the parser does; without it,
+    fall back to the type-sorted canonical order.
+    """
+    if item_order is None:
+      items = _canonical_items(items)
+      for i, arrays in enumerate(self._item_arrays):
+        src = items[:, i]
+        arrays.exists[target] = src['exists']
+        arrays.type[target] = src['type']
+        arrays.state[target] = src['state']
+        arrays.x[target] = src['pos_x']
+        arrays.y[target] = src['pos_y']
+      return
+
+    empty = item_order < 0
+    gathered = np.take_along_axis(
+        items, np.where(empty, 0, item_order).astype(np.intp), axis=1)
     for i, arrays in enumerate(self._item_arrays):
-      src = items[:, i]
-      arrays.exists[target] = src['exists']
-      arrays.type[target] = src['type']
-      arrays.state[target] = src['state']
-      arrays.x[target] = src['pos_x']
-      arrays.y[target] = src['pos_y']
+      src = gathered[:, i]
+      keep = ~empty[:, i]
+      arrays.exists[target] = keep
+      arrays.type[target] = np.where(keep, src['type'], 0)
+      arrays.state[target] = np.where(keep, src['state'], 0)
+      arrays.x[target] = np.where(keep, src['pos_x'], 0)
+      arrays.y[target] = np.where(keep, src['pos_y'], 0)
 
 
 T = tp.TypeVar('T')
