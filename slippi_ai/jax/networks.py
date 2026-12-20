@@ -7,6 +7,7 @@ import os
 from typing import Any, Callable, Optional, Tuple
 import typing as tp
 
+from melee.stages import EDGE_GROUND_POSITION
 import jax
 import jax.numpy as jnp
 from flax import nnx
@@ -681,6 +682,7 @@ class ResBlock(nnx.Module):
       activation: Callable[[Array], Array] = nnx.relu,
       layer_norm: str = 'nnx',
       fused_gelu: bool = False,
+      swiglu: bool = False,
   ):
     # Set only when `activation` is jax.nn.gelu(approximate=True): the block
     # may then run as fused GPU kernels (ffw_pallas.resblock).
@@ -691,7 +693,9 @@ class ResBlock(nnx.Module):
       self.layernorm = TensorFlowLayerNorm(residual_size, rngs=rngs)
     else:
       raise ValueError(f'Unknown layer norm type: {layer_norm}')
-    self.linear1 = nnx.Linear(residual_size, hidden_size or residual_size, rngs=rngs)
+    hidden_size = hidden_size or residual_size
+    self._swiglu = swiglu
+    self.linear1 = nnx.Linear(residual_size, hidden_size * (2 if swiglu else 1), rngs=rngs)
     self.activation = activation
     # Initialize the output projection to zero so resnet starts as identity
     self.linear2 = nnx.Linear(
@@ -706,7 +710,11 @@ class ResBlock(nnx.Module):
         return out
     x = self.layernorm(residual)
     x = self.linear1(x)
-    x = self.activation(x)
+    if self._swiglu:
+      gate, value = jnp.split(x, 2, axis=-1)
+      x = jax.nn.silu(gate) * value
+    else:
+      x = self.activation(x)
     x = self.linear2(x)
     return residual + x
 
@@ -724,10 +732,19 @@ class TransformerLike(Sequential, BuildableNetwork[Array, Array]):
         hidden_size=128,
         num_layers=1,
         ffw_multiplier=4,
+        ffw_width=0,  # Use an explicit inner width for a parameter-matched experiment.
         recurrent_layer='lstm',
         activation='gelu',
         gelu_approximate=True,
         layer_norm='nnx',
+        # Hyperparameters for the non-RNN recurrent layers (mamba2, mamba3, gdn, attn).
+        core_state=64,  # mamba2 d_state / gsa2 slots per head
+        core_head_dim=64,  # mamba2 headdim / gdn, gdn2, gsa2 head_dim / attn head_dim
+        core_expand=2.0,  # mamba2 expand / gdn, gdn2, gsa2 expand_v
+        core_chunk=28,  # mamba2 and gdn chunk length
+        core_window=84,  # attn window
+        core_mem_stride=30,  # memattn: frames per memory token
+        core_mem_slots=480,  # memattn: cached memory tokens
     )
 
   def __init__(
@@ -742,20 +759,55 @@ class TransformerLike(Sequential, BuildableNetwork[Array, Array]):
       gelu_approximate: bool = True,
       layer_norm: str = 'nnx',
       remat: bool = False,
+      core_state: int = 64,
+      core_head_dim: int = 64,
+      core_expand: float = 2.0,
+      core_chunk: int = 28,
+      core_window: int = 84,
+      core_mem_stride: int = 30,
+      core_mem_slots: int = 480,
+      ffw_width: Optional[int] = None,
   ):
     self._hidden_size = hidden_size
     self._num_layers = num_layers
     self._ffw_multiplier = ffw_multiplier
 
-    recurrent_constructor = dict(
+    # recurrent_layer may be a comma-separated pattern cycled over the layers,
+    # e.g. 'lstm,lstm,attn' for a hybrid with attention every third layer.
+    recurrent_pattern = [name.strip() for name in recurrent_layer.split(',')]
+    recurrent_constructors = dict(
         lstm=LSTM,
         gru=GRU,
-    )[recurrent_layer]
+        mamba2=functools.partial(
+            Mamba2, d_state=core_state, headdim=core_head_dim,
+            expand=core_expand, chunk=core_chunk),
+        mamba3=functools.partial(
+            Mamba3, d_state=core_state, headdim=core_head_dim,
+            expand=core_expand, chunk=core_chunk),
+        gdn=functools.partial(
+            GatedDeltaNet, head_dim=core_head_dim, expand_v=core_expand,
+            chunk=core_chunk),
+        gdn2=functools.partial(
+            GatedDeltaNet2, head_dim=core_head_dim, expand_v=core_expand),
+        gsa2=functools.partial(
+            GatedSlotAttention2, head_dim=core_head_dim, expand_v=core_expand,
+            slots=core_state),
+        attn=functools.partial(
+            WindowAttention, num_heads=max(1, hidden_size // core_head_dim),
+            window=core_window),
+        memattn=functools.partial(
+            MemoryAttention, num_heads=max(1, hidden_size // core_head_dim),
+            stride=core_mem_stride, slots=core_mem_slots),
+    )
+    for name in recurrent_pattern:
+      if name not in recurrent_constructors:
+        raise ValueError(f'unknown recurrent layer {name!r}')
 
     activation_fn = dict(
         relu=nnx.relu,
         gelu=lambda x: nnx.gelu(x, approximate=gelu_approximate),
         tanh=nnx.tanh,
+        swiglu=jax.nn.silu,
     )[activation]
 
     layers: list[Network[Array, Array]] = []
@@ -764,16 +816,18 @@ class TransformerLike(Sequential, BuildableNetwork[Array, Array]):
     encoder = EmbedLinear(input_size, hidden_size, rngs=rngs)
     layers.append(FFWWrapper(encoder, output_size=hidden_size))
 
-    for _ in range(num_layers):
+    for i in range(num_layers):
+      recurrent_constructor = recurrent_constructors[recurrent_pattern[i % len(recurrent_pattern)]]
       recurrent = ResidualWrapper(
           recurrent_constructor(rngs, hidden_size, hidden_size, remat=remat))
       layers.append(recurrent)
 
       ffw_layer = ResBlock(
-          rngs, hidden_size, hidden_size * ffw_multiplier,
+          rngs, hidden_size, ffw_width or hidden_size * ffw_multiplier,
           activation=activation_fn,
           layer_norm=layer_norm,
-          fused_gelu=activation == 'gelu' and gelu_approximate)
+          fused_gelu=activation == 'gelu' and gelu_approximate,
+          swiglu=activation == 'swiglu')
       layers.append(FFWWrapper(ffw_layer, output_size=hidden_size))
 
     # Don't use RematWrapper as it changes the network state structure which
@@ -947,6 +1001,24 @@ class SimpleEmbedModule(EmbedModule[Action]):
     del remat  # unused
     return self._embed_state_action(state_action)
 
+class MatchupAdapter(nnx.Module):
+  """A low-rank correction to the shared recurrent output for selected characters."""
+
+  def __init__(self, width, rank, characters, rngs):
+    self.characters = tuple(characters)
+    if not self.characters or len(set(self.characters)) != len(self.characters) or rank <= 0:
+      raise ValueError('Matchup adapters require a positive rank and unique character IDs.')
+    self.down = nnx.Linear(width, rank, rngs=rngs)
+    self.up = nnx.Linear(len(characters) * rank, width, use_bias=False,
+                         kernel_init=nnx.initializers.zeros_init(), rngs=rngs)
+
+  def __call__(self, output, character):
+    channels = jax.nn.silu(self.down(output))
+    mask = character[..., None] == jnp.asarray(self.characters)
+    channels = channels[..., None, :] * mask[..., :, None]
+    return output + self.up(channels.reshape((*output.shape[:-1], len(self.characters) * channels.shape[-1])))
+
+
 class SimpleEmbedNetwork(StateActionNetwork[Action]):
   """Embeds the state and action using provided embedding module."""
 
@@ -955,10 +1027,17 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
       embed_module: EmbedModule[Action],
       network: Network[Array, Array],
       remat: bool = False,
+      matchup_adapter: MatchupAdapter | None = None,
   ):
     self._embed_module = embed_module
     self._network = network
     self._remat = remat
+    self.matchup_adapter = matchup_adapter
+
+  def _adapt(self, output, state_action):
+    if self.matchup_adapter is None:
+      return output
+    return self.matchup_adapter(output, state_action.state.p1.character)
 
   @property
   def output_size(self) -> int:
@@ -1031,7 +1110,7 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
     embedded = self._embed(state_action)
     output, next_state = self._network.step(embedded, self._check_state_dtype(prev_state))
     assert isinstance(output, Array)
-    return output, next_state
+    return self._adapt(output, state_action), next_state
 
   def unroll(
       self,
@@ -1042,7 +1121,7 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
     embedded = self._embed_for_unroll(state_action)
     output, final_state = self._network.unroll(embedded, reset, self._check_state_dtype(initial_state))
     assert isinstance(output, Array)
-    return output, final_state
+    return self._adapt(output, state_action), final_state
 
   def scan(
       self,
@@ -1053,7 +1132,61 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
     embedded = self._embed(state_action)
     output, final_state = self._network.scan(embedded, reset, self._check_state_dtype(initial_state))
     assert isinstance(output, Array)
-    return output, final_state
+    return self._adapt(output, state_action), final_state
+
+class MotionEmbedNetwork(SimpleEmbedNetwork):
+  """Adds spacing and finite differences from the same observations the agent sees."""
+
+  num_features = 8
+  _ledges = tuple(next((x for stage, x in EDGE_GROUND_POSITION.items() if stage.value == i),
+                       0.) for i in range(embed_lib.embed_stage.size))
+
+  def initial_state(self, batch_size, rngs):
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    history = jnp.zeros((*shape, 5), jax_utils.module_dtype(self))
+    return super().initial_state(batch_size, rngs), history
+
+  @staticmethod
+  def _positions(game, dtype):
+    return jnp.stack((game.p0.x, game.p0.y, game.p1.x, game.p1.y,
+                      jnp.ones_like(game.p0.x)), axis=-1).astype(dtype)
+
+  @classmethod
+  def _features(cls, positions, previous, stage, reset):
+    # Calculate in fp32 after storing history at the actor's precision. Suppress
+    # discontinuities at resets and respawns independently for the two players.
+    xy = positions[..., :4].astype(jnp.float32)
+    delta = (xy - previous[..., :4]).reshape((*xy.shape[:-1], 2, 2))
+    valid = (previous[..., 4] != 0) & ~reset
+    vel = jnp.where((valid[..., None] & (abs(delta).max(-1) < 25))[..., None], delta, 0.)
+    separation = (xy[..., 2:] - xy[..., :2]) * .05
+    ledge = jnp.take(jnp.asarray(cls._ledges), stage, mode='clip')
+    clearance = jnp.where(ledge[..., None] > 0,
+                          (ledge[..., None] - abs(xy[..., ::2])) * .05, 0.)
+    return jnp.concatenate((separation, vel[..., 0, :] * .5,
+                            (vel[..., 1, :] - vel[..., 0, :]) * .5, clearance), -1)
+
+  def step(self, state_action, prev_state):
+    recurrent, previous = prev_state
+    embedded = self._embed(state_action)
+    positions = self._positions(state_action.state, embedded.dtype)
+    features = self._features(positions, previous, state_action.state.stage, jnp.asarray(False))
+    x = jnp.concatenate((embedded, features.astype(embedded.dtype)), -1)
+    output, recurrent = self._network.step(x, recurrent)
+    return self._adapt(output, state_action), (recurrent, positions)
+
+  def unroll(self, state_action, reset, initial_state):
+    recurrent, previous = initial_state
+    embedded = self._embed(state_action)
+    positions = self._positions(state_action.state, embedded.dtype)
+    history = jnp.concatenate((previous[None], positions), axis=0)
+    features = self._features(positions, history[:-1], state_action.state.stage, reset)
+    x = jnp.concatenate((embedded, features.astype(embedded.dtype)), -1)
+    output, recurrent = self._network.unroll(x, reset, recurrent)
+    return self._adapt(output, state_action), (recurrent, history[-1])
+
+  def scan(self, state_action, reset, initial_state):
+    return StateActionNetwork.scan(self, state_action, reset, initial_state)
 
 # TODO: unify with controller_heads
 class ControllerRNN(nnx.Module, tp.Generic[Action]):
@@ -1516,10 +1649,1264 @@ class EnhancedEmbedModule(nnx.Module, EmbedModule[Action]):
         [p(dtype) if isinstance(p, embed_lookup.LazyEmbed) else p for p in parts],
         axis=-1)
 
+
+# ---------------------------------------------------------------------------
+# Alternative recurrent cores.
+#
+# Each takes time-major [T, B, D] inputs, honors per-frame resets, provides an
+# O(1)-per-frame `step` for the actor (the base class derives `scan` from it),
+# and overrides `unroll` with a chunked, matmul-form algorithm so training is
+# not a launch-bound scan over time like the LSTM. State is kept in fp32.
+
+def _pad_time(x: Array, multiple: int) -> tuple[Array, int]:
+  t = x.shape[0]
+  pad = (-t) % multiple
+  if pad:
+    x = jnp.concatenate([x, jnp.zeros((pad,) + x.shape[1:], x.dtype)], axis=0)
+  return x, pad
+
+
+def _segsum(x: Array) -> Array:
+  """x: [..., L] -> [..., L, L]; out[..., i, j] = sum_{j<k<=i} x[..., k]; -inf above diagonal."""
+  L = x.shape[-1]
+  x = jnp.broadcast_to(x[..., None], x.shape + (L,))
+  x = jnp.where(jnp.tril(jnp.ones((L, L), bool), -1), x, 0)
+  x_segsum = jnp.cumsum(x, axis=-2)
+  return jnp.where(jnp.tril(jnp.ones((L, L), bool), 0), x_segsum, -jnp.inf)
+
+
+def ssd_chunked(X, A, Bm, Cm, chunk: int, initial_state, reset=None):
+  """Mamba-2 structured state space duality, chunked form.
+
+  X: [B, T, H, P] (already scaled by dt); A: [B, T, H] log-decay (<= 0);
+  Bm, Cm: [B, T, N] (shared across heads) or [B, T, H, N] (per head);
+  initial_state: [B, H, P, N] fp32; reset: optional [B, T] bool.
+  X/Bm/Cm may be bf16; matmuls accumulate in fp32 and the state stays fp32.
+  Episode resets are handled exactly by masking every decay term that would
+  cross a reset (rather than pushing a huge negative into the cumsums, which
+  loses fp32 precision). Returns (Y [B, T, H, P], final state).
+  """
+  b, t, h, p = X.shape
+  n = Bm.shape[-1]
+  c = t // chunk
+  act = X.dtype
+  f32 = jnp.float32
+  mm = functools.partial(jnp.einsum, preferred_element_type=f32)
+  if reset is None:
+    reset = jnp.zeros((b, t), bool)
+  seg = jnp.cumsum(reset.astype(jnp.int32), axis=1).reshape(b, c, chunk)  # [b, c, l]
+  A = jnp.where(reset[..., None], 0, A)
+  X = X.reshape(b, c, chunk, h, p)
+  A = A.reshape(b, c, chunk, h).transpose(0, 3, 1, 2)  # [b, h, c, l]
+  per_head = Bm.ndim == 4
+  A_cumsum = jnp.cumsum(A, axis=-1)
+  same = (seg[..., :, None] == seg[..., None, :])[:, None]  # [b, 1, c, l, s]
+  L = jnp.where(same, jnp.exp(_segsum(A)), 0)  # [b, h, c, l, s]
+  if per_head:
+    Bm = Bm.reshape(b, c, chunk, h, n)
+    Cm = Cm.reshape(b, c, chunk, h, n)
+    G = mm('bclhn,bcshn->bhcls', Cm, Bm)  # [b, h, c, l, s]
+    M = (G * L).astype(act)
+  else:
+    Bm = Bm.reshape(b, c, chunk, n)
+    Cm = Cm.reshape(b, c, chunk, n)
+    G = mm('bcln,bcsn->bcls', Cm, Bm)  # [b, c, l, s], shared across heads
+    M = (G[:, None] * L).astype(act)  # [b, h, c, l, s]
+  Y_diag = mm('bhcls,bcshp->bclhp', M, X)
+  seg_end = seg[..., -1]  # [b, c]
+  seg_start = jnp.concatenate([jnp.zeros((b, 1), jnp.int32), seg_end[:, :-1]], axis=1)
+  to_end = (seg == seg_end[..., None])[:, None]  # [b, 1, c, l]
+  decay_states = jnp.where(to_end, jnp.exp(A_cumsum[..., -1:] - A_cumsum), 0)
+  X_dec = (X.astype(f32) * jnp.moveaxis(decay_states, 1, 3)[..., None]).astype(act)  # [b,c,l,h,p]
+  states = (mm('bclhn,bclhp->bchpn', Bm, X_dec) if per_head
+            else mm('bcln,bclhp->bchpn', Bm, X_dec))
+  # Inter-chunk recurrence as a scan over chunks: S_c = keep_c * S_{c-1} + states_c,
+  # where keep_c is the chunk's total decay, zeroed if the chunk has a reset.
+  # (A closed form over all chunk pairs would hold c+1 copies of the state.)
+  from_start = (seg == seg_start[..., None])[:, None]  # [b, 1, c, l]
+  state_decay_out = jnp.where(from_start, jnp.exp(A_cumsum), 0)  # [b, h, c, l]
+  keep = jnp.where((seg_end == seg_start)[:, None], jnp.exp(A_cumsum[..., -1]), 0)  # [b, h, c]
+
+  # A Python loop rather than lax.scan: c is tiny (3 in training, 1 in the
+  # actor) and differentiating a scan made XLA keep ~5 full state histories.
+  S = initial_state
+  Y_offs = []
+  for i in range(c):
+    CS = (mm('blhn,bhpn->blhp', Cm[:, i], S.astype(act)) if per_head
+          else mm('bln,bhpn->blhp', Cm[:, i], S.astype(act)))  # [b, l, h, p]
+    Y_offs.append(CS * jnp.moveaxis(state_decay_out[:, :, i], 1, 2)[..., None])
+    S = keep[:, :, i][..., None, None] * S + states[:, i]
+  final_state = S
+  Y_off = jnp.stack(Y_offs, axis=1)
+  return (Y_diag + Y_off).reshape(b, t, h, p), final_state
+
+
+
+
+def _conv_carry(x_pad: Array, seg_pad: Array, seg: Array, T: int, d_conv: int) -> Array:
+  """The conv window to carry: the last d_conv-1 real frames, zeroed before a reset.
+
+  x_pad: [B, d_conv-1+T', C] is the cached window followed by this call's
+  inputs, so index i holds frame i-(d_conv-1). Zeroing entries from an earlier
+  episode segment makes the carried state identical to a fresh reset state.
+  """
+  last = x_pad[:, T:T + d_conv - 1]
+  same = seg_pad[:, T:T + d_conv - 1] == seg[:, T - 1][:, None]
+  return jnp.where(same[..., None], last, 0)
+
+
+class Mamba2(BuildableNetwork[Array, Array]):
+  """Mamba-2 mixer (Dao & Gu 2024), ngroups=1, gated RMSNorm, causal conv."""
+
+  @classmethod
+  def name(cls) -> str:
+    return 'mamba2'
+
+  @classmethod
+  def default_config(cls) -> dict[str, tp.Any]:
+    return dict(hidden_size=128, d_state=64, headdim=64, expand=2.0, d_conv=4, chunk=28)
+
+  def __init__(
+      self, rngs: nnx.Rngs, input_size: int, hidden_size: int,
+      d_state: int = 64, headdim: int = 64, expand: float = 2.0,
+      d_conv: int = 4, chunk: int = 28, remat: bool = False,
+  ):
+    del remat
+    self._output_size = hidden_size
+    self.d_inner = int(expand * hidden_size)
+    self.d_state = d_state
+    self.headdim = headdim
+    self.nheads = self.d_inner // headdim
+    if self.nheads * headdim != self.d_inner:
+      raise ValueError('expand * hidden_size must be a multiple of headdim')
+    self.chunk = chunk
+    self.d_conv = d_conv
+    self.conv_dim = self.d_inner + 2 * d_state
+    self.in_proj = nnx.Linear(
+        input_size, 2 * self.d_inner + 2 * d_state + self.nheads, use_bias=False, rngs=rngs)
+    self.conv_w = nnx.Param(
+        jax.random.normal(rngs.params(), (d_conv, self.conv_dim)) / math.sqrt(d_conv))
+    self.conv_b = nnx.Param(jnp.zeros((self.conv_dim,)))
+    dt = jnp.exp(jax.random.uniform(rngs.params(), (self.nheads,))
+                 * (math.log(0.1) - math.log(0.001)) + math.log(0.001))
+    self.dt_bias = nnx.Param(dt + jnp.log(-jnp.expm1(-dt)))  # inverse softplus
+    self.A_log = nnx.Param(jnp.log(jax.random.uniform(rngs.params(), (self.nheads,), minval=1, maxval=16)))
+    self.D = nnx.Param(jnp.ones((self.nheads,)))
+    self.norm = nnx.RMSNorm(self.d_inner, rngs=rngs)
+    self.out_proj = nnx.Linear(self.d_inner, hidden_size, use_bias=False, rngs=rngs)
+
+  @property
+  def output_size(self) -> int:
+    return self._output_size
+
+  def _state_dtype(self):
+    # The trainer and actor carry recurrent state in the module's param dtype
+    # (see EmbedNetwork._check_state_dtype); compute stays fp32 internally.
+    return jax_utils.module_dtype(self)
+
+  def initial_state(self, batch_size: Shape, rngs: nnx.Rngs):
+    del rngs
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    dt = self._state_dtype()
+    return (
+        jnp.zeros(shape + (self.nheads, self.headdim, self.d_state), dt),
+        jnp.zeros(shape + (self.d_conv - 1, self.conv_dim), dt),
+    )
+
+  def _split(self, x: Array):
+    zxbcdt = self.in_proj(x)
+    return jnp.split(zxbcdt, [self.d_inner, 2 * self.d_inner + 2 * self.d_state], axis=-1)
+
+  def _finish(self, Y: Array, xs: Array, z: Array) -> Array:
+    dtype = z.dtype
+    Y = Y.astype(dtype) + xs * self.D[...].astype(dtype)[:, None]
+    y = Y.reshape(Y.shape[:-2] + (self.d_inner,))
+    return self.out_proj(self.norm(y * jax.nn.silu(z)))
+
+  def _dt_and_decay(self, dt_raw: Array):
+    dt = jax.nn.softplus(dt_raw + self.dt_bias[...].astype(dt_raw.dtype)).astype(jnp.float32)
+    A = -jnp.exp(self.A_log[...].astype(jnp.float32))
+    return dt, dt * A
+
+  def step(self, inputs: Array, prev_state):
+    ssm, conv_state = prev_state
+    dtype = inputs.dtype
+    z, xBC, dt_raw = self._split(inputs)
+    window = jnp.concatenate([conv_state.astype(dtype), xBC[:, None]], axis=1)  # [B, d_conv, C]
+    w = self.conv_w[...].astype(dtype)
+    xBC = jax.nn.silu(jnp.einsum('bkc,kc->bc', window, w) + self.conv_b[...].astype(dtype))
+    xs, Bm, Cm = jnp.split(xBC, [self.d_inner, self.d_inner + self.d_state], axis=-1)
+    dt, dA = self._dt_and_decay(dt_raw)
+    xs = xs.reshape(xs.shape[0], self.nheads, self.headdim)
+    X = (xs.astype(jnp.float32) * dt[..., None])
+    ssm = (jnp.exp(dA)[..., None, None] * ssm.astype(jnp.float32)
+           + X[..., None] * Bm.astype(jnp.float32)[:, None, None, :])
+    Y = jnp.einsum('bhpn,bn->bhp', ssm, Cm.astype(jnp.float32))
+    sd = self._state_dtype()
+    return self._finish(Y, xs, z), (ssm.astype(sd), window[:, 1:].astype(sd))
+
+  def unroll(self, inputs: Array, reset: Array, initial_state):
+    ssm, conv_state = initial_state
+    dtype = inputs.dtype
+    T = inputs.shape[0]
+    chunk = min(self.chunk, T)  # short actor calls must not pad up to a full chunk
+    x, pad = _pad_time(inputs, chunk)
+    reset, _ = _pad_time(reset, chunk)
+    x = jnp.swapaxes(x, 0, 1)  # [B, T', D]
+    reset = jnp.swapaxes(reset, 0, 1)
+    B, Tp, _ = x.shape
+    z, xBC, dt_raw = self._split(x)
+    # Causal depthwise conv with the carried window. Inputs from before a reset
+    # are zeroed so the conv does not leak across episodes.
+    seg = jnp.cumsum(reset.astype(jnp.int32), axis=1)  # [B, T']
+    xBC_pad = jnp.concatenate([conv_state.astype(dtype), xBC], axis=1)
+    seg_pad = jnp.concatenate(
+        [jnp.zeros((B, self.d_conv - 1), jnp.int32), seg], axis=1)
+    w = self.conv_w[...].astype(dtype)
+    conv = self.conv_b[...].astype(dtype)
+    for k in range(self.d_conv):
+      tap = xBC_pad[:, k:k + Tp]
+      same = (seg_pad[:, k:k + Tp] == seg)[..., None]
+      conv = conv + jnp.where(same, tap, 0) * w[k]
+    xBC = jax.nn.silu(conv)
+    new_conv_state = _conv_carry(xBC_pad, seg_pad, seg, T, self.d_conv)
+    xs, Bm, Cm = jnp.split(xBC, [self.d_inner, self.d_inner + self.d_state], axis=-1)
+    dt, dA = self._dt_and_decay(dt_raw)
+    xs = xs.reshape(B, Tp, self.nheads, self.headdim)
+    X = (xs.astype(jnp.float32) * dt[..., None]).astype(dtype)
+    if pad:
+      # Padded frames must leave the SSM state untouched: no decay, no input.
+      valid = (jnp.arange(Tp) < T)[None, :, None]
+      dA = jnp.where(valid, dA, 0)
+      X = jnp.where(valid[..., None], X, 0)
+    Y, final_ssm = ssd_chunked(X, dA, Bm, Cm, chunk, ssm.astype(jnp.float32), reset=reset)
+    y = self._finish(Y, xs, z)  # [B, T', D]
+    y = jnp.swapaxes(y, 0, 1)[:T]
+    sd = self._state_dtype()
+    return y, (final_ssm.astype(sd), new_conv_state.astype(sd))
+
+
+def _rotate_pairs(v: Array, ang: Array) -> Array:
+  """Rotate consecutive pairs of the last axis of v by angles ang (fp32).
+
+  v: [..., N], ang: [..., N/2] (broadcastable to v's leading dims).
+  """
+  v2 = v.astype(jnp.float32).reshape(v.shape[:-1] + (-1, 2))
+  cos, sin = jnp.cos(ang), jnp.sin(ang)
+  x, y = v2[..., 0], v2[..., 1]
+  out = jnp.stack([x * cos - y * sin, x * sin + y * cos], axis=-1)
+  return out.reshape(v.shape)
+
+
+def _rms_normalize(x: Array, eps: float = 1e-6) -> Array:
+  xf = x.astype(jnp.float32)
+  return xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
+
+
+class Mamba3(BuildableNetwork[Array, Array]):
+  """Mamba-3 mixer (arXiv 2603.15569), SISO variant.
+
+  Relative to Mamba2: no short conv; B/C are RMS-normalized with per-head
+  biases (so they become per-head); the state is complex (a data-dependent
+  rotation of each pair of state dims per step, alongside the real decay);
+  and the input is discretized with the generalized trapezoidal rule
+    h_t = a_t R_t (h_{t-1} + (1-l_t) dt_t B_{t-1} x_{t-1}) + l_t dt_t B_t x_t,
+  l_t = sigmoid(u_t). In chunked form this is the Mamba-2 SSD on the rotated
+  B/C with per-frame input weight w_t = l_t dt_t + (1-l_{t+1}) dt_{t+1} (the
+  share of x_t that only becomes visible at t+1), minus a diagonal correction
+  on y_t for that deferred share. The carried state is (h in the current
+  frame, x_T, B_T) so the next unroll can add the deferred share of frame T.
+  """
+
+  @classmethod
+  def name(cls) -> str:
+    return 'mamba3'
+
+  @classmethod
+  def default_config(cls) -> dict[str, tp.Any]:
+    return dict(hidden_size=128, d_state=64, headdim=64, expand=2.0, chunk=28)
+
+  def __init__(
+      self, rngs: nnx.Rngs, input_size: int, hidden_size: int,
+      d_state: int = 64, headdim: int = 64, expand: float = 2.0,
+      chunk: int = 28, remat: bool = False, d_conv: int = 0,
+  ):
+    del remat, d_conv
+    if d_state % 2:
+      raise ValueError('d_state must be even (rotations act on pairs)')
+    self._output_size = hidden_size
+    self.d_inner = int(expand * hidden_size)
+    self.d_state = d_state
+    self.headdim = headdim
+    self.nheads = self.d_inner // headdim
+    if self.nheads * headdim != self.d_inner:
+      raise ValueError('expand * hidden_size must be a multiple of headdim')
+    self.chunk = chunk
+    # z, x, B, C, dt, lambda-logit, rotation frequencies (shared across heads,
+    # scaled per head by dt like the decay).
+    self.in_proj = nnx.Linear(
+        input_size, 2 * self.d_inner + 2 * d_state + 2 * self.nheads + d_state // 2,
+        use_bias=False, rngs=rngs)
+    dt = jnp.exp(jax.random.uniform(rngs.params(), (self.nheads,))
+                 * (math.log(0.1) - math.log(0.001)) + math.log(0.001))
+    self.dt_bias = nnx.Param(dt + jnp.log(-jnp.expm1(-dt)))  # inverse softplus
+    self.A_log = nnx.Param(jnp.log(jax.random.uniform(rngs.params(), (self.nheads,), minval=1, maxval=16)))
+    # Rotation frequency bias: log-spaced so that dt * theta spans slow to fast
+    # rotations (dt ~ 1e-3..1e-1 at init).
+    self.theta_bias = nnx.Param(jnp.logspace(-1, 1, d_state // 2))
+    self.lambda_bias = nnx.Param(jnp.zeros((self.nheads,)))  # lambda = 0.5 at init
+    self.B_bias = nnx.Param(jnp.ones((self.nheads, d_state)))
+    self.C_bias = nnx.Param(jnp.ones((self.nheads, d_state)))
+    self.D = nnx.Param(jnp.ones((self.nheads,)))
+    self.norm = nnx.RMSNorm(self.d_inner, rngs=rngs)
+    self.out_proj = nnx.Linear(self.d_inner, hidden_size, use_bias=False, rngs=rngs)
+
+  @property
+  def output_size(self) -> int:
+    return self._output_size
+
+  def _state_dtype(self):
+    return jax_utils.module_dtype(self)
+
+  def initial_state(self, batch_size: Shape, rngs: nnx.Rngs):
+    del rngs
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    dt = self._state_dtype()
+    return dict(
+        h=jnp.zeros(shape + (self.nheads, self.headdim, self.d_state), dt),
+        x_last=jnp.zeros(shape + (self.nheads, self.headdim), dt),
+        B_last=jnp.zeros(shape + (self.nheads, self.d_state), dt),
+    )
+
+  def _project(self, x: Array):
+    """x: [..., D] -> z, xs [..., H, P], B, C [..., H, N] (fp32), dt, lam, theta
+    [..., H], [..., H], [..., N/2] (fp32)."""
+    H, N, P = self.nheads, self.d_state, self.headdim
+    parts = jnp.split(self.in_proj(x), [
+        self.d_inner, 2 * self.d_inner, 2 * self.d_inner + N, 2 * self.d_inner + 2 * N,
+        2 * self.d_inner + 2 * N + H, 2 * self.d_inner + 2 * N + 2 * H], axis=-1)
+    z, xs, Bm, Cm, dt_raw, lam_raw, th_raw = parts
+    f32 = jnp.float32
+    xs = xs.reshape(xs.shape[:-1] + (H, P))
+    Bm = _rms_normalize(Bm)[..., None, :] + self.B_bias[...].astype(f32)
+    Cm = _rms_normalize(Cm)[..., None, :] + self.C_bias[...].astype(f32)
+    dt = jax.nn.softplus(dt_raw.astype(f32) + self.dt_bias[...].astype(f32))
+    lam = jax.nn.sigmoid(lam_raw.astype(f32) + self.lambda_bias[...].astype(f32))
+    theta = th_raw.astype(f32) + self.theta_bias[...].astype(f32)
+    return z, xs, Bm, Cm, dt, lam, theta
+
+  def _decay(self, dt: Array) -> Array:
+    return dt * -jnp.exp(self.A_log[...].astype(jnp.float32))
+
+  def _finish(self, Y: Array, xs: Array, z: Array) -> Array:
+    dtype = z.dtype
+    Y = Y.astype(dtype) + xs * self.D[...].astype(dtype)[:, None]
+    y = Y.reshape(Y.shape[:-2] + (self.d_inner,))
+    return self.out_proj(self.norm(y * jax.nn.silu(z)))
+
+  def step(self, inputs: Array, prev_state):
+    f32 = jnp.float32
+    h = prev_state['h'].astype(f32)
+    x_last = prev_state['x_last'].astype(f32)
+    B_last = prev_state['B_last'].astype(f32)
+    z, xs, Bm, Cm, dt, lam, theta = self._project(inputs)
+    dA = self._decay(dt)  # [b, h]
+    ang = dt[..., None] * theta[..., None, :]  # [b, h, n/2]
+    deferred = ((1 - lam) * dt)[..., None, None] * x_last[..., None] * B_last[:, :, None, :]
+    h = jnp.exp(dA)[..., None, None] * _rotate_pairs(h + deferred, ang[..., None, :])
+    h = h + (lam * dt)[..., None, None] * xs.astype(f32)[..., None] * Bm[:, :, None, :]
+    Y = jnp.einsum('bhpn,bhn->bhp', h, Cm)
+    sd = self._state_dtype()
+    state = dict(h=h.astype(sd), x_last=xs.astype(sd), B_last=Bm.astype(sd))
+    return self._finish(Y, xs, z), state
+
+  def unroll(self, inputs: Array, reset: Array, initial_state):
+    f32 = jnp.float32
+    dtype = inputs.dtype
+    T = inputs.shape[0]
+    chunk = min(self.chunk, T)
+    x, pad = _pad_time(inputs, chunk)
+    reset, _ = _pad_time(reset, chunk)
+    x = jnp.swapaxes(x, 0, 1)  # [B, T', D]
+    reset = jnp.swapaxes(reset, 0, 1)
+    Bsz, Tp, _ = x.shape
+    z, xs, Bm, Cm, dt, lam, theta = self._project(x)
+    if pad:
+      # Padded frames: no decay, no rotation, no input, nothing deferred.
+      valid = (jnp.arange(Tp) < T)[None, :, None]
+      dt = jnp.where(valid, dt, 0)
+    dA = self._decay(dt)  # [B, T', H]
+    not_reset = 1 - reset.astype(f32)
+    # Share of x_t deferred to t+1 (zero across a reset and after the last
+    # real frame, whose deferred share is handed to the next unroll).
+    d_next = ((1 - lam) * dt * not_reset[..., None])  # [B, T', H]: weight x_{t-1} gets at t
+    d_t = jnp.concatenate([d_next[:, 1:], jnp.zeros_like(d_next[:, :1])], axis=1)
+    w = lam * dt + d_t
+    X = (xs.astype(f32) * w[..., None]).astype(dtype)
+    # Rotations: work in the frame of time 0 (B/C rotated back by the
+    # cumulative angle), so the SSD is real; rotate the final state forward.
+    # Cumulative angle over time as a triangular matmul: XLA's cumsum along a
+    # non-minor axis of this [B, T, H, N/2] tensor hung the GPU compiler.
+    inc = dt[..., None] * theta[:, :, None, :]  # [B, T', H, N/2]
+    tri = jnp.tril(jnp.ones((Tp, Tp), f32))
+    ang = jnp.einsum('ts,bshk->bthk', tri, inc)  # [B, T', H, N/2]
+    Bt = _rotate_pairs(Bm, -ang).astype(dtype)
+    Ct = _rotate_pairs(Cm, -ang).astype(dtype)
+    # Initial state: previous h plus the deferred share of the previous frame.
+    h0 = initial_state['h'].astype(f32)
+    x_last = initial_state['x_last'].astype(f32)
+    B_last = initial_state['B_last'].astype(f32)
+    h0 = h0 + d_next[:, 0][..., None, None] * x_last[..., None] * B_last[:, :, None, :]
+    Y, hT = ssd_chunked(X, dA, Bt, Ct, chunk, h0, reset=reset)
+    # Diagonal correction: the deferred share of x_t is not yet visible at t.
+    CB = jnp.einsum('bthn,bthn->bth', Cm, Bm)  # rotation cancels on the diagonal
+    Y = Y - (d_t * CB)[..., None] * xs.astype(f32)
+    hT = _rotate_pairs(hT, ang[:, T - 1][..., None, :])
+    y = self._finish(Y, xs, z)
+    y = jnp.swapaxes(y, 0, 1)[:T]
+    sd = self._state_dtype()
+    state = dict(h=hT.astype(sd), x_last=xs[:, T - 1].astype(sd), B_last=Bm[:, T - 1].astype(sd))
+    return y, state
+
+
+def gated_delta_rule_chunked(q, k, v, g, beta, chunk: int, initial_state, reset=None):
+  """Gated DeltaNet (Yang et al. 2024) in chunked WY form.
+
+  q, k: [B, T, H, K] (k assumed L2-normalized), v: [B, T, H, V], g: [B, T, H]
+  log-decay (<= 0), beta: [B, T, H] in (0, 1), initial_state S: [B, H, K, V]
+  (fp32), reset: optional [B, T] bool (handled by masking, see ssd_chunked).
+  q/k/v may be bf16; matmuls accumulate in fp32 and the state stays fp32.
+  Recurrence: S_t = exp(g_t) S_{t-1} (I - beta_t k_t k_t^T) + beta_t k_t v_t^T,
+  o_t = S_t^T q_t.
+  """
+  b, t, h, dk = q.shape
+  dv = v.shape[-1]
+  c = t // chunk
+  act = q.dtype
+  f32 = jnp.float32
+  mm = functools.partial(jnp.einsum, preferred_element_type=f32)
+  if reset is None:
+    reset = jnp.zeros((b, t), bool)
+  g = jnp.where(reset[..., None], 0, g)
+  seg = jnp.cumsum(reset.astype(jnp.int32), axis=1).reshape(b, c, chunk)[:, :, None]  # [b,c,1,l]
+  rs = lambda x: x.reshape(b, c, chunk, h, *x.shape[3:]).swapaxes(2, 3)  # [b, c, h, l, ...]
+  q, k, v, g, beta = rs(q), rs(k), rs(v), rs(g), rs(beta)
+  g_cum = jnp.cumsum(g, axis=-1)  # [b, c, h, l]
+  same = seg[..., :, None] == seg[..., None, :]  # [b, c, 1, l, s]
+  seg_end = seg[..., -1:]  # [b, c, 1, 1]
+  seg_start = jnp.concatenate(
+      [jnp.zeros((b, 1, 1, 1), jnp.int32), seg_end[:, :-1]], axis=1)
+  from_start = seg == seg_start  # [b, c, 1, l]: no reset at or before l in chunk
+  to_end = seg == seg_end  # [b, c, 1, l]: no reset after l in chunk
+  mask_strict = jnp.tril(jnp.ones((chunk, chunk), bool), -1)
+  # Only l >= s entries are used (diff <= 0); clamp the rest so exp() can't
+  # overflow to inf and leak NaNs through the masks' gradients.
+  g_diff = jnp.minimum(g_cum[..., :, None] - g_cum[..., None, :], 0.0)
+  decay = jnp.where(same, jnp.exp(g_diff), 0)
+  k_beta = (k.astype(f32) * beta[..., None]).astype(act)
+  # inv = (I + tril(diag(beta) K K^T decay, -1))^{-1}: one batched triangular
+  # solve (a single cuBLAS trsm) instead of a 27-step forward substitution,
+  # which showed up as hundreds of tiny kernels per layer.
+  lower = jnp.where(mask_strict, mm('bchlk,bchsk->bchls', k_beta, k) * decay, 0) + jnp.eye(chunk)
+  eye = jnp.broadcast_to(jnp.eye(chunk, dtype=f32), lower.shape)
+  inv = jax.scipy.linalg.solve_triangular(lower, eye, lower=True, unit_diagonal=True)
+  u = jnp.einsum('bchls,bchsv->bchlv', inv, v.astype(f32) * beta[..., None]).astype(act)
+  exp_g_from_start = jnp.where(from_start, jnp.exp(g_cum), 0)  # [b, c, h, l]
+  w = jnp.einsum('bchls,bchsk->bchlk', inv,
+                 k_beta.astype(f32) * exp_g_from_start[..., None]).astype(act)
+  exp_g_to_end = jnp.where(to_end, jnp.exp(g_cum[..., -1:] - g_cum), 0)
+  chunk_keep = jnp.where(seg_end == seg_start, jnp.exp(g_cum[..., -1:]), 0)[..., 0]  # [b, c, h]
+  causal_decay = jnp.where(jnp.tril(jnp.ones((chunk, chunk), bool)), decay, 0)
+
+  # Python loop over the (few) chunks; see ssd_chunked for why not lax.scan.
+  S = initial_state
+  outs = []
+  for i in range(c):
+    q_i, k_i, u_i, w_i = q[:, i], k[:, i], u[:, i], w[:, i]
+    S_act = S.astype(act)
+    v_new = u_i.astype(f32) - mm('bhlk,bhkv->bhlv', w_i, S_act)  # [b, h, l, v] fp32
+    q_dec = (q_i.astype(f32) * exp_g_from_start[:, i][..., None]).astype(act)
+    o_inter = mm('bhlk,bhkv->bhlv', q_dec, S_act)
+    a = mm('bhlk,bhsk->bhls', q_i, k_i) * causal_decay[:, i]
+    outs.append((o_inter + mm('bhls,bhsv->bhlv', a.astype(act), v_new.astype(act))).astype(act))
+    k_dec = (k_i.astype(f32) * exp_g_to_end[:, i][..., None]).astype(act)
+    S = S * chunk_keep[:, i][..., None, None] + mm('bhlk,bhlv->bhkv', k_dec, v_new.astype(act))
+  o = jnp.stack(outs, axis=1).swapaxes(2, 3).reshape(b, t, h, dv)
+  return o, S
+
+
+def _gdn_core():
+  """Fused Pallas kernel on GPU (SLIPPI_GDN_PALLAS=0 disables), XLA elsewhere."""
+  from slippi_ai.jax import pallas_utils
+  if (pallas_utils.enabled() and os.environ.get('SLIPPI_GDN_PALLAS', '1') != '0'
+      and jax.default_backend() == 'gpu'):
+    from slippi_ai.jax import gdn_pallas  # pylint: disable=g-import-not-at-top
+    return gdn_pallas.gated_delta_rule_chunked
+  return gated_delta_rule_chunked
+
+
+class GatedDeltaNet(BuildableNetwork[Array, Array]):
+  """Gated DeltaNet layer (Yang, Kautz & Hatamizadeh 2024)."""
+
+  @classmethod
+  def name(cls) -> str:
+    return 'gdn'
+
+  @classmethod
+  def default_config(cls) -> dict[str, tp.Any]:
+    return dict(hidden_size=128, head_dim=64, expand_v=2.0, d_conv=4, chunk=28)
+
+  def __init__(
+      self, rngs: nnx.Rngs, input_size: int, hidden_size: int,
+      head_dim: int = 64, expand_v: float = 2.0, d_conv: int = 4,
+      chunk: int = 28, remat: bool = False,
+  ):
+    del remat
+    self._output_size = hidden_size
+    self.head_dim = head_dim
+    self.nheads = hidden_size // head_dim
+    if self.nheads * head_dim != hidden_size:
+      raise ValueError('hidden_size must be a multiple of head_dim')
+    self.v_dim = int(expand_v * head_dim)
+    self.d_conv = d_conv
+    self.chunk = chunk
+    qk = hidden_size
+    vd = self.nheads * self.v_dim
+    self.conv_dim = 2 * qk + vd
+    # q, k, v, gate z, decay a, beta b
+    self.in_proj = nnx.Linear(
+        input_size, 2 * qk + 2 * vd + 2 * self.nheads, use_bias=False, rngs=rngs)
+    self.conv_w = nnx.Param(
+        jax.random.normal(rngs.params(), (d_conv, self.conv_dim)) / math.sqrt(d_conv))
+    self.conv_b = nnx.Param(jnp.zeros((self.conv_dim,)))
+    dt = jnp.exp(jax.random.uniform(rngs.params(), (self.nheads,))
+                 * (math.log(0.1) - math.log(0.001)) + math.log(0.001))
+    self.dt_bias = nnx.Param(dt + jnp.log(-jnp.expm1(-dt)))
+    self.A_log = nnx.Param(jnp.log(jax.random.uniform(rngs.params(), (self.nheads,), minval=1, maxval=16)))
+    self.norm = nnx.RMSNorm(vd, rngs=rngs)
+    self.out_proj = nnx.Linear(vd, hidden_size, use_bias=False, rngs=rngs)
+
+  @property
+  def output_size(self) -> int:
+    return self._output_size
+
+  def _state_dtype(self):
+    return jax_utils.module_dtype(self)
+
+  def initial_state(self, batch_size: Shape, rngs: nnx.Rngs):
+    del rngs
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    dt = self._state_dtype()
+    return (
+        jnp.zeros(shape + (self.nheads, self.head_dim, self.v_dim), dt),
+        jnp.zeros(shape + (self.d_conv - 1, self.conv_dim), dt),
+    )
+
+  def _split(self, x: Array):
+    qk = self.nheads * self.head_dim
+    vd = self.nheads * self.v_dim
+    parts = jnp.split(self.in_proj(x), [2 * qk + vd, 2 * qk + 2 * vd, 2 * qk + 2 * vd + self.nheads], axis=-1)
+    qkv, z, a_raw, b_raw = parts
+    return qkv, z, a_raw, b_raw
+
+  def _heads(self, qkv: Array):
+    qk = self.nheads * self.head_dim
+    q, k, v = jnp.split(qkv, [qk, 2 * qk], axis=-1)
+    hd = lambda x, d: x.reshape(x.shape[:-1] + (self.nheads, d))
+    q, k, v = hd(q, self.head_dim), hd(k, self.head_dim), hd(v, self.v_dim)
+    # Normalize in fp32, but hand back the activation dtype: the per-frame head
+    # tensors are the bulk of the learner's memory. S accumulates in fp32.
+    def norm(x):
+      x32 = x.astype(jnp.float32)
+      return (x32 / jnp.maximum(jnp.linalg.norm(x32, axis=-1, keepdims=True), 1e-6)).astype(x.dtype)
+    return norm(q), norm(k), v
+
+  def _gates(self, a_raw: Array, b_raw: Array):
+    dt = jax.nn.softplus(a_raw.astype(jnp.float32) + self.dt_bias[...])
+    g = -dt * jnp.exp(self.A_log[...])  # log decay
+    beta = jax.nn.sigmoid(b_raw.astype(jnp.float32))
+    return g, beta
+
+  def _finish(self, o: Array, z: Array) -> Array:
+    o = o.reshape(o.shape[:-2] + (self.nheads * self.v_dim,)).astype(z.dtype)
+    return self.out_proj(self.norm(o * jax.nn.silu(z)))
+
+  def step(self, inputs: Array, prev_state):
+    S, conv_state = prev_state
+    dtype = inputs.dtype
+    qkv, z, a_raw, b_raw = self._split(inputs)
+    window = jnp.concatenate([conv_state.astype(dtype), qkv[:, None]], axis=1)
+    qkv = jax.nn.silu(jnp.einsum('bkc,kc->bc', window, self.conv_w[...].astype(dtype))
+                      + self.conv_b[...].astype(dtype))
+    q, k, v = self._heads(qkv)
+    g, beta = self._gates(a_raw, b_raw)
+    q, k, v = (x.astype(jnp.float32) for x in (q, k, v))
+    S = S.astype(jnp.float32) * jnp.exp(g)[..., None, None]
+    kS = jnp.einsum('bhk,bhkv->bhv', k, S)
+    S = S + jnp.einsum('bhk,bhv->bhkv', k, beta[..., None] * (v - kS))
+    o = jnp.einsum('bhk,bhkv->bhv', q, S)
+    sd = self._state_dtype()
+    return self._finish(o, z), (S.astype(sd), window[:, 1:].astype(sd))
+
+  def unroll(self, inputs: Array, reset: Array, initial_state):
+    S, conv_state = initial_state
+    dtype = inputs.dtype
+    T = inputs.shape[0]
+    chunk = min(self.chunk, T)
+    x, pad = _pad_time(inputs, chunk)
+    reset, _ = _pad_time(reset, chunk)
+    x = jnp.swapaxes(x, 0, 1)
+    reset = jnp.swapaxes(reset, 0, 1)
+    B, Tp, _ = x.shape
+    qkv, z, a_raw, b_raw = self._split(x)
+    seg = jnp.cumsum(reset.astype(jnp.int32), axis=1)
+    qkv_pad = jnp.concatenate([conv_state.astype(dtype), qkv], axis=1)
+    seg_pad = jnp.concatenate([jnp.zeros((B, self.d_conv - 1), jnp.int32), seg], axis=1)
+    w = self.conv_w[...].astype(dtype)
+    conv = self.conv_b[...].astype(dtype)
+    for kk in range(self.d_conv):
+      same = (seg_pad[:, kk:kk + Tp] == seg)[..., None]
+      conv = conv + jnp.where(same, qkv_pad[:, kk:kk + Tp], 0) * w[kk]
+    qkv = jax.nn.silu(conv)
+    new_conv_state = _conv_carry(qkv_pad, seg_pad, seg, T, self.d_conv)
+    q, k, v = self._heads(qkv)
+    g, beta = self._gates(a_raw, b_raw)
+    # Padded frames: beta=0 and g=0 leave the state untouched.
+    if pad:
+      valid = (jnp.arange(Tp) < T)[None, :, None]
+      beta = jnp.where(valid, beta, 0)
+      g = jnp.where(valid, g, 0)
+    o, S = _gdn_core()(
+        q, k, v, g, beta, chunk, S.astype(jnp.float32), reset=reset)
+    y = jnp.swapaxes(self._finish(o, z), 0, 1)[:T]
+    sd = self._state_dtype()
+    return y, (S.astype(sd), new_conv_state.astype(sd))
+
+
+# ---------------------------------------------------------------------------
+# Gated Delta Rule-2 memories: Gated DeltaNet-2 (arXiv 2605.22791) and Gated
+# Slot Attention-2 (arXiv 2610.02816). Both are built on one recurrence over a
+# state S in R^{K x V} with a channel-wise decay, an erase direction e_t and a
+# write target z_t (see gdr2_pallas for the fused kernels and their backward).
+
+def gated_delta_rule2_scan(x, k, e, z, g, initial_state, reset=None,
+                           value_read: bool = False):
+  """Frame-by-frame reference for gdr2_pallas.gated_delta_rule2 (same contract).
+
+  S_t = (I - k_t e_t^T) Diag(exp(g_t)) S_{t-1} + k_t z_t^T, with S zeroed at a
+  reset frame before the update. Reads o_t = S_t^T x_t (x in R^K) by default, or
+  h_t = S_t x_t (x in R^V) when value_read. k, e, g: [B, T, H, K]; z: [B, T, H, V];
+  initial_state: [B, H, K, V]. A scan over time: correct everywhere, but only
+  meant for tests, CPU and short unrolls (its backward stores every state).
+  """
+  f32 = jnp.float32
+  B, T = k.shape[:2]
+  if reset is None:
+    reset = jnp.zeros((B, T), bool)
+  tm = lambda a: jnp.swapaxes(a, 0, 1)
+
+  def body(S, inp):
+    x_t, k_t, e_t, z_t, g_t, r_t = inp
+    a = jnp.where(r_t[:, None, None], 0.0, jnp.exp(g_t.astype(f32)))
+    S = S * a[..., None]
+    u = z_t.astype(f32) - jnp.einsum('bhkv,bhk->bhv', S, e_t.astype(f32))
+    S = S + k_t.astype(f32)[..., None] * u[..., None, :]
+    if value_read:
+      y = jnp.einsum('bhkv,bhv->bhk', S, x_t.astype(f32))
+    else:
+      y = jnp.einsum('bhkv,bhk->bhv', S, x_t.astype(f32))
+    return S, y
+
+  S, y = jax.lax.scan(
+      body, initial_state.astype(f32),
+      (tm(x), tm(k), tm(e), tm(z), tm(g), tm(reset)))
+  return tm(y).astype(k.dtype if value_read else x.dtype), S
+
+
+def _gdr2_core():
+  """Fused Pallas kernels on GPU (SLIPPI_GDR2_PALLAS=0 disables), scan elsewhere."""
+  from slippi_ai.jax import pallas_utils
+  if (pallas_utils.enabled() and os.environ.get('SLIPPI_GDR2_PALLAS', '1') != '0'
+      and jax.default_backend() == 'gpu'):
+    from slippi_ai.jax import gdr2_pallas  # pylint: disable=g-import-not-at-top
+    return gdr2_pallas.gated_delta_rule2
+  return gated_delta_rule2_scan
+
+
+def _gdr2_step(S, x, k, e, z, g, value_read: bool = False):
+  """One frame of the recurrence above. S: [B, H, K, V] fp32; vectors [B, H, *]."""
+  S = S * jnp.exp(g)[..., None]
+  u = z - jnp.einsum('bhkv,bhk->bhv', S, e)
+  S = S + k[..., None] * u[..., None, :]
+  if value_read:
+    return jnp.einsum('bhkv,bhv->bhk', S, x), S
+  return jnp.einsum('bhkv,bhk->bhv', S, x), S
+
+
+def _xavier(gain: float = 2 ** -2.5):
+  """Xavier-uniform with the small gain both papers use for every projection."""
+  return jax.nn.initializers.variance_scaling(gain ** 2, 'fan_avg', 'uniform')
+
+
+def _l2_normalize(x: Array) -> Array:
+  # Normalize in fp32 but hand back the activation dtype (see GatedDeltaNet._heads).
+  x32 = x.astype(jnp.float32)
+  return (x32 / jnp.maximum(jnp.linalg.norm(x32, axis=-1, keepdims=True), 1e-6)).astype(x.dtype)
+
+
+def _log_decay(raw: Array, dt_bias: Array, A_log: Array, nheads: int) -> Array:
+  """g = -exp(A_log)[head] * softplus(raw + dt_bias) in fp32; [..., H, K]."""
+  f32 = jnp.float32
+  dt = jax.nn.softplus(raw.astype(f32) + dt_bias.astype(f32))
+  dt = dt.reshape(dt.shape[:-1] + (nheads, -1))
+  return -dt * jnp.exp(A_log.astype(f32))[:, None]
+
+
+def _decay_params(rngs: nnx.Rngs, nheads: int, channels: int):
+  """(dt_bias per channel, A_log per head), initialized as in Gated DeltaNet-2."""
+  dt = jnp.exp(jax.random.uniform(rngs.params(), (channels,))
+               * (math.log(0.1) - math.log(0.001)) + math.log(0.001))
+  dt_bias = nnx.Param(dt + jnp.log(-jnp.expm1(-dt)))
+  A_log = nnx.Param(jnp.log(jax.random.uniform(rngs.params(), (nheads,), minval=1, maxval=16)))
+  return dt_bias, A_log
+
+
+def _short_conv_unroll(pre: Array, conv_state: Array, reset: Array,
+                       w: Array, bias: Array, d_conv: int):
+  """Depthwise causal conv + SiLU over [B, T, C] that never looks across a reset.
+
+  Returns the activations and the window to carry (pre-activation inputs).
+  """
+  B, T, _ = pre.shape
+  seg = jnp.cumsum(reset.astype(jnp.int32), axis=1)
+  pad = jnp.concatenate([conv_state.astype(pre.dtype), pre], axis=1)
+  seg_pad = jnp.concatenate([jnp.zeros((B, d_conv - 1), jnp.int32), seg], axis=1)
+  acc = bias
+  for kk in range(d_conv):
+    same = (seg_pad[:, kk:kk + T] == seg)[..., None]
+    acc = acc + jnp.where(same, pad[:, kk:kk + T], 0) * w[kk]
+  return jax.nn.silu(acc), _conv_carry(pad, seg_pad, seg, T, d_conv)
+
+
+def _rms_gate(o: Array, weight: Array, gate: Array, eps: float = 1e-5) -> Array:
+  """Per-head RMS norm of o [..., H, V], scaled by weight [V] and an output gate."""
+  o32 = o.astype(jnp.float32)
+  o32 = o32 * jax.lax.rsqrt(jnp.mean(jnp.square(o32), axis=-1, keepdims=True) + eps)
+  return o32.astype(gate.dtype) * weight.astype(gate.dtype) * gate
+
+
+class GatedDeltaNet2(BuildableNetwork[Array, Array]):
+  """Gated DeltaNet-2 layer (Hatamizadeh, Choi & Kautz 2026, arXiv 2605.22791).
+
+    S_t = (I - k_t (b_t * k_t)^T) Diag(alpha_t) S_{t-1} + k_t (w_t * v_t)^T
+    o_t = S_t^T q_t
+
+  Gated DeltaNet's scalar decay and scalar beta become a channel-wise decay
+  alpha_t and erase gate b_t on the key axis and a channel-wise write gate w_t
+  on the value axis. Block design follows the paper: q/k/v through a short
+  causal conv and SiLU (q, k L2-normalized), a low-rank decay branch, and a
+  per-head RMS norm with a SiLU output gate before the output projection.
+  """
+
+  @classmethod
+  def name(cls) -> str:
+    return 'gdn2'
+
+  @classmethod
+  def default_config(cls) -> dict[str, tp.Any]:
+    return dict(hidden_size=128, head_dim=64, expand_v=2.0, d_conv=4)
+
+  def __init__(
+      self, rngs: nnx.Rngs, input_size: int, hidden_size: int,
+      head_dim: int = 64, expand_v: float = 2.0, d_conv: int = 4,
+      neg_eigval: bool = False, remat: bool = False,
+  ):
+    del remat
+    self._output_size = hidden_size
+    self.head_dim = head_dim
+    self.nheads = hidden_size // head_dim
+    if self.nheads * head_dim != hidden_size:
+      raise ValueError('hidden_size must be a multiple of head_dim')
+    self.v_dim = int(expand_v * head_dim)
+    self.d_conv = d_conv
+    self.neg_eigval = neg_eigval
+    qk = hidden_size
+    vd = self.nheads * self.v_dim
+    rank = self.v_dim  # low-rank decay and output-gate branches
+    self.conv_dim = 2 * qk + vd
+    # in_proj: [q, k, v | erase b | write w | decay (low rank) | output gate (low rank)]
+    self.splits = (self.conv_dim, self.conv_dim + qk, self.conv_dim + qk + vd,
+                   self.conv_dim + qk + vd + rank)
+    init = _xavier()
+    self.in_proj = nnx.Linear(
+        input_size, self.conv_dim + qk + vd + 2 * rank, use_bias=False,
+        kernel_init=init, rngs=rngs)
+    self.decay_up = nnx.Linear(rank, qk, use_bias=False, kernel_init=init, rngs=rngs)
+    self.gate_up = nnx.Linear(rank, vd, kernel_init=init, rngs=rngs)
+    self.conv_w = nnx.Param(
+        jax.random.normal(rngs.params(), (d_conv, self.conv_dim)) / math.sqrt(d_conv))
+    self.conv_b = nnx.Param(jnp.zeros((self.conv_dim,)))
+    self.dt_bias, self.A_log = _decay_params(rngs, self.nheads, qk)
+    self.norm_w = nnx.Param(jnp.ones((self.v_dim,)))
+    self.out_proj = nnx.Linear(vd, hidden_size, use_bias=False, kernel_init=init, rngs=rngs)
+
+  @property
+  def output_size(self) -> int:
+    return self._output_size
+
+  def _state_dtype(self):
+    return jax_utils.module_dtype(self)
+
+  def initial_state(self, batch_size: Shape, rngs: nnx.Rngs):
+    del rngs
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    dt = self._state_dtype()
+    return (
+        jnp.zeros(shape + (self.nheads, self.head_dim, self.v_dim), dt),
+        jnp.zeros(shape + (self.d_conv - 1, self.conv_dim), dt),
+    )
+
+  def _heads(self, qkv: Array):
+    qk = self.nheads * self.head_dim
+    q, k, v = jnp.split(qkv, [qk, 2 * qk], axis=-1)
+    hd = lambda x, d: x.reshape(x.shape[:-1] + (self.nheads, d))
+    return (_l2_normalize(hd(q, self.head_dim)), _l2_normalize(hd(k, self.head_dim)),
+            hd(v, self.v_dim))
+
+  def _gates(self, b_raw: Array, w_raw: Array, f_lo: Array):
+    f32 = jnp.float32
+    g = _log_decay(self.decay_up(f_lo), self.dt_bias[...], self.A_log[...], self.nheads)
+    hd = lambda x, d: x.reshape(x.shape[:-1] + (self.nheads, d))
+    b = hd(jax.nn.sigmoid(b_raw.astype(f32)), self.head_dim)
+    if self.neg_eigval:
+      b = 2 * b
+    w = hd(jax.nn.sigmoid(w_raw.astype(f32)), self.v_dim)
+    return g, b, w
+
+  def _finish(self, o: Array, gate_lo: Array) -> Array:
+    gate = jax.nn.silu(self.gate_up(gate_lo)).reshape(o.shape)
+    y = _rms_gate(o, self.norm_w[...], gate)
+    return self.out_proj(y.reshape(y.shape[:-2] + (self.nheads * self.v_dim,)))
+
+  def step(self, inputs: Array, prev_state):
+    S, conv_state = prev_state
+    dtype = inputs.dtype
+    f32 = jnp.float32
+    qkv, b_raw, w_raw, f_lo, gate_lo = jnp.split(self.in_proj(inputs), self.splits, axis=-1)
+    window = jnp.concatenate([conv_state.astype(dtype), qkv[:, None]], axis=1)
+    qkv = jax.nn.silu(jnp.einsum('bkc,kc->bc', window, self.conv_w[...].astype(dtype))
+                      + self.conv_b[...].astype(dtype))
+    q, k, v = (x.astype(f32) for x in self._heads(qkv))
+    g, b, w = self._gates(b_raw, w_raw, f_lo)
+    o, S = _gdr2_step(S.astype(f32), q, k, b * k, w * v, g)
+    sd = self._state_dtype()
+    return self._finish(o.astype(dtype), gate_lo), (S.astype(sd), window[:, 1:].astype(sd))
+
+  def unroll(self, inputs: Array, reset: Array, initial_state):
+    S, conv_state = initial_state
+    dtype = inputs.dtype
+    f32 = jnp.float32
+    x = jnp.swapaxes(inputs, 0, 1)
+    reset = jnp.swapaxes(reset, 0, 1)
+    qkv, b_raw, w_raw, f_lo, gate_lo = jnp.split(self.in_proj(x), self.splits, axis=-1)
+    qkv, new_conv_state = _short_conv_unroll(
+        qkv, conv_state, reset, self.conv_w[...].astype(dtype),
+        self.conv_b[...].astype(dtype), self.d_conv)
+    q, k, v = self._heads(qkv)
+    g, b, w = self._gates(b_raw, w_raw, f_lo)
+    e = (b * k.astype(f32)).astype(dtype)
+    z = (w * v.astype(f32)).astype(dtype)
+    o, S = _gdr2_core()(q, k, e, z, g, S.astype(f32), reset=reset)
+    y = jnp.swapaxes(self._finish(o, gate_lo), 0, 1)
+    sd = self._state_dtype()
+    return y, (S.astype(sd), new_conv_state.astype(sd))
+
+
+class GatedSlotAttention2(BuildableNetwork[Array, Array]):
+  """Gated Slot Attention-2 layer (Li et al. 2026, arXiv 2610.02816).
+
+  Two Gated Delta Rule-2 memories per head share a slot vector s_t in R^M (the
+  paper's w_t). In this file's [key axis, value axis] state orientation:
+
+    S1 in R^{M x Dk}:  S1_t = (I - s (b1 * s)^T) Diag(a1) S1_{t-1} + s (c1 * k)^T
+    S2 in R^{M x Dv}:  S2_t = (I - s (b2 * s)^T) Diag(a2) S2_{t-1} + s (c2 * v)^T
+    h_t = silu(S1_t q_t / sqrt(Dk)),    o_t = S2_t^T h_t
+
+  S1 is the paper's Gated Oja Rule-2 memory (it corrects the key stored for a
+  slot and is read from the key side, giving slot activations); S2 is its Gated
+  Delta Rule-2 memory, transposed. Decay and erase gates are slot-wise, write
+  gates act on the key (c1) and value (c2) channels. The paper does not say
+  where its 1/sqrt(d) scale goes; it is applied to the query here, which is
+  where the reference Gated DeltaNet-2 kernels apply theirs.
+  """
+
+  @classmethod
+  def name(cls) -> str:
+    return 'gsa2'
+
+  @classmethod
+  def default_config(cls) -> dict[str, tp.Any]:
+    return dict(hidden_size=128, head_dim=64, expand_v=2.0, slots=64, d_conv=4)
+
+  def __init__(
+      self, rngs: nnx.Rngs, input_size: int, hidden_size: int,
+      head_dim: int = 64, expand_v: float = 2.0, slots: int = 64,
+      d_conv: int = 4, remat: bool = False,
+  ):
+    del remat
+    self._output_size = hidden_size
+    self.head_dim = head_dim
+    self.nheads = hidden_size // head_dim
+    if self.nheads * head_dim != hidden_size:
+      raise ValueError('hidden_size must be a multiple of head_dim')
+    self.v_dim = int(expand_v * head_dim)
+    self.slots = slots
+    self.d_conv = d_conv
+    qk = hidden_size
+    vd = self.nheads * self.v_dim
+    sd = self.nheads * slots
+    rank = self.v_dim
+    self.qkv_dim = 2 * qk + vd
+    self.conv_dim = self.qkv_dim + sd
+    # in_proj: [q, k, v | slot (low rank) | erase b1, b2 | write c1 (keys), c2 (values)
+    #           | decay 1, decay 2 (low rank) | output gate (low rank)]
+    sizes = [self.qkv_dim, rank, sd, sd, qk, vd, rank, rank, rank]
+    self.splits = tuple(sum(sizes[:i + 1]) for i in range(len(sizes) - 1))
+    init = _xavier()
+    self.in_proj = nnx.Linear(
+        input_size, sum(sizes), use_bias=False, kernel_init=init, rngs=rngs)
+    self.slot_up = nnx.Linear(rank, sd, use_bias=False, kernel_init=init, rngs=rngs)
+    self.decay1_up = nnx.Linear(rank, sd, use_bias=False, kernel_init=init, rngs=rngs)
+    self.decay2_up = nnx.Linear(rank, sd, use_bias=False, kernel_init=init, rngs=rngs)
+    self.gate_up = nnx.Linear(rank, vd, kernel_init=init, rngs=rngs)
+    self.conv_w = nnx.Param(
+        jax.random.normal(rngs.params(), (d_conv, self.conv_dim)) / math.sqrt(d_conv))
+    self.conv_b = nnx.Param(jnp.zeros((self.conv_dim,)))
+    self.dt_bias1, self.A_log1 = _decay_params(rngs, self.nheads, sd)
+    self.dt_bias2, self.A_log2 = _decay_params(rngs, self.nheads, sd)
+    self.norm_w = nnx.Param(jnp.ones((self.v_dim,)))
+    self.out_proj = nnx.Linear(vd, hidden_size, use_bias=False, kernel_init=init, rngs=rngs)
+
+  @property
+  def output_size(self) -> int:
+    return self._output_size
+
+  def _state_dtype(self):
+    return jax_utils.module_dtype(self)
+
+  def initial_state(self, batch_size: Shape, rngs: nnx.Rngs):
+    del rngs
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    dt = self._state_dtype()
+    return (
+        jnp.zeros(shape + (self.nheads, self.slots, self.head_dim), dt),
+        jnp.zeros(shape + (self.nheads, self.slots, self.v_dim), dt),
+        jnp.zeros(shape + (self.d_conv - 1, self.conv_dim), dt),
+    )
+
+  def _pre_conv(self, x: Array):
+    qkv, slot_lo, b1, b2, c1, c2, f1_lo, f2_lo, gate_lo = jnp.split(
+        self.in_proj(x), self.splits, axis=-1)
+    pre = jnp.concatenate([qkv, self.slot_up(slot_lo)], axis=-1)
+    return pre, (b1, b2, c1, c2, f1_lo, f2_lo), gate_lo
+
+  def _heads(self, conv: Array):
+    qk = self.nheads * self.head_dim
+    q, k, v, s = jnp.split(conv, [qk, 2 * qk, self.qkv_dim], axis=-1)
+    hd = lambda x, d: x.reshape(x.shape[:-1] + (self.nheads, d))
+    return (_l2_normalize(hd(q, self.head_dim)), _l2_normalize(hd(k, self.head_dim)),
+            hd(v, self.v_dim), _l2_normalize(hd(s, self.slots)))
+
+  def _gates(self, raw):
+    b1, b2, c1, c2, f1_lo, f2_lo = raw
+    f32 = jnp.float32
+    sig = lambda x, d: jax.nn.sigmoid(x.astype(f32)).reshape(x.shape[:-1] + (self.nheads, d))
+    g1 = _log_decay(self.decay1_up(f1_lo), self.dt_bias1[...], self.A_log1[...], self.nheads)
+    g2 = _log_decay(self.decay2_up(f2_lo), self.dt_bias2[...], self.A_log2[...], self.nheads)
+    return (g1, g2, sig(b1, self.slots), sig(b2, self.slots),
+            sig(c1, self.head_dim), sig(c2, self.v_dim))
+
+  def _finish(self, o: Array, gate_lo: Array) -> Array:
+    gate = jax.nn.sigmoid(self.gate_up(gate_lo)).reshape(o.shape)
+    y = _rms_gate(o, self.norm_w[...], gate)
+    return self.out_proj(y.reshape(y.shape[:-2] + (self.nheads * self.v_dim,)))
+
+  def step(self, inputs: Array, prev_state):
+    S1, S2, conv_state = prev_state
+    dtype = inputs.dtype
+    f32 = jnp.float32
+    pre, raw, gate_lo = self._pre_conv(inputs)
+    window = jnp.concatenate([conv_state.astype(dtype), pre[:, None]], axis=1)
+    conv = jax.nn.silu(jnp.einsum('bkc,kc->bc', window, self.conv_w[...].astype(dtype))
+                       + self.conv_b[...].astype(dtype))
+    q, k, v, s = (x.astype(f32) for x in self._heads(conv))
+    g1, g2, b1, b2, c1, c2 = self._gates(raw)
+    h, S1 = _gdr2_step(S1.astype(f32), q * self.head_dim ** -0.5, s, b1 * s, c1 * k, g1,
+                       value_read=True)
+    o, S2 = _gdr2_step(S2.astype(f32), jax.nn.silu(h), s, b2 * s, c2 * v, g2)
+    sd = self._state_dtype()
+    return self._finish(o.astype(dtype), gate_lo), (
+        S1.astype(sd), S2.astype(sd), window[:, 1:].astype(sd))
+
+  def unroll(self, inputs: Array, reset: Array, initial_state):
+    S1, S2, conv_state = initial_state
+    dtype = inputs.dtype
+    f32 = jnp.float32
+    x = jnp.swapaxes(inputs, 0, 1)
+    reset = jnp.swapaxes(reset, 0, 1)
+    pre, raw, gate_lo = self._pre_conv(x)
+    conv, new_conv_state = _short_conv_unroll(
+        pre, conv_state, reset, self.conv_w[...].astype(dtype),
+        self.conv_b[...].astype(dtype), self.d_conv)
+    q, k, v, s = self._heads(conv)
+    g1, g2, b1, b2, c1, c2 = self._gates(raw)
+    s32 = s.astype(f32)
+    cast = lambda a: a.astype(dtype)
+    core = _gdr2_core()
+    p = cast(q.astype(f32) * self.head_dim ** -0.5)
+    h, S1 = core(p, s, cast(b1 * s32), cast(c1 * k.astype(f32)), g1,
+                 S1.astype(f32), reset=reset, value_read=True)
+    o, S2 = core(jax.nn.silu(h), s, cast(b2 * s32), cast(c2 * v.astype(f32)), g2,
+                 S2.astype(f32), reset=reset)
+    y = jnp.swapaxes(self._finish(o, gate_lo), 0, 1)
+    sd = self._state_dtype()
+    return y, (S1.astype(sd), S2.astype(sd), new_conv_state.astype(sd))
+
+
+def _rope(x: Array, pos: Array) -> Array:
+  """Rotary embedding. x: [..., T, H, D] (D even), pos: [..., T]."""
+  d = x.shape[-1]
+  inv_freq = 1.0 / (10000 ** (jnp.arange(0, d, 2, dtype=jnp.float32) / d))
+  ang = pos[..., None].astype(jnp.float32) * inv_freq  # [..., T, D/2]
+  ang = ang[..., None, :]  # heads axis
+  cos, sin = jnp.cos(ang).astype(x.dtype), jnp.sin(ang).astype(x.dtype)
+  x1, x2 = x[..., 0::2], x[..., 1::2]
+  out = jnp.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+  return out.reshape(x.shape)
+
+
+class WindowAttention(BuildableNetwork[Array, Array]):
+  """Causal multi-head attention over a sliding window of recent frames.
+
+  The recurrent state is a KV cache of the last `window` frames (plus their
+  episode segment ids and positions), so the actor can step frame by frame.
+  Keys from before the most recent reset are masked out.
+  """
+
+  @classmethod
+  def name(cls) -> str:
+    return 'attn'
+
+  @classmethod
+  def default_config(cls) -> dict[str, tp.Any]:
+    return dict(hidden_size=128, num_heads=2, window=84)
+
+  def __init__(
+      self, rngs: nnx.Rngs, input_size: int, hidden_size: int,
+      num_heads: int = 2, window: int = 84, remat: bool = False,
+  ):
+    del remat
+    self._output_size = hidden_size
+    self.num_heads = num_heads
+    self.head_dim = hidden_size // num_heads
+    if self.head_dim * num_heads != hidden_size or self.head_dim % 2:
+      raise ValueError('hidden_size must be num_heads * even head_dim')
+    self.window = window
+    self.norm = nnx.LayerNorm(input_size, rngs=rngs)
+    self.qkv = nnx.Linear(input_size, 3 * hidden_size, use_bias=False, rngs=rngs)
+    self.out_proj = nnx.Linear(hidden_size, hidden_size, use_bias=False, rngs=rngs)
+
+  @property
+  def output_size(self) -> int:
+    return self._output_size
+
+  def initial_state(self, batch_size: Shape, rngs: nnx.Rngs):
+    del rngs
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    W, H, D = self.window, self.num_heads, self.head_dim
+    dt = jax_utils.module_dtype(self)  # state is carried in the module dtype
+    return dict(
+        k=jnp.zeros(shape + (W, H, D), dt),
+        v=jnp.zeros(shape + (W, H, D), dt),
+        # segment id per cached frame; -1 marks an empty slot.
+        seg=jnp.full(shape + (W,), -1, jnp.int32),
+        pos=jnp.zeros(shape + (W,), jnp.int32),
+        # segment id and position of the most recent frame.
+        cur_seg=jnp.zeros(shape, jnp.int32),
+        cur_pos=jnp.zeros(shape, jnp.int32),
+    )
+
+  def _qkv(self, x: Array):
+    h = self.qkv(self.norm(x))
+    q, k, v = jnp.split(h, 3, axis=-1)
+    split = lambda a: a.reshape(a.shape[:-1] + (self.num_heads, self.head_dim))
+    return split(q), split(k), split(v)
+
+  def _attend(self, q, k, v, mask):
+    """q: [B, Tq, H, D], k/v: [B, Tk, H, D], mask: [B, Tq, Tk] -> [B, Tq, H*D]."""
+    scale = 1.0 / math.sqrt(self.head_dim)
+    logits = jnp.einsum('bqhd,bkhd->bhqk', q, k).astype(jnp.float32) * scale
+    logits = jnp.where(mask[:, None], logits, -1e30)
+    probs = jax.nn.softmax(logits, axis=-1).astype(q.dtype)
+    out = jnp.einsum('bhqk,bkhd->bqhd', probs, v)
+    return out.reshape(out.shape[:-2] + (self.num_heads * self.head_dim,))
+
+  def unroll(self, inputs: Array, reset: Array, initial_state):
+    st = initial_state
+    dtype = inputs.dtype
+    x = jnp.swapaxes(inputs, 0, 1)  # [B, T, D]
+    reset = jnp.swapaxes(reset, 0, 1)
+    B, T, _ = x.shape
+    W = self.window
+    # Segment ids continue from the cached state; a reset starts a new segment.
+    seg = st['cur_seg'][:, None] + jnp.cumsum(reset.astype(jnp.int32), axis=1)
+    pos = st['cur_pos'][:, None] + jnp.arange(1, T + 1)[None]
+    q, k, v = self._qkv(x)
+    k_all = jnp.concatenate([st['k'].astype(dtype), k], axis=1)
+    v_all = jnp.concatenate([st['v'].astype(dtype), v], axis=1)
+    seg_all = jnp.concatenate([st['seg'], seg], axis=1)
+    pos_all = jnp.concatenate([st['pos'], pos], axis=1)
+    # key j visible to query i iff same segment, not in the future, within window.
+    dist = pos[:, :, None] - pos_all[:, None, :]
+    mask = (seg_all[:, None, :] == seg[:, :, None]) & (dist >= 0) & (dist < W)
+    out = self._attend(_rope(q, pos), _rope(k_all, pos_all), v_all, mask)
+    y = jnp.swapaxes(self.out_proj(out), 0, 1)
+    # Canonicalize the carried cache so it equals what frame-by-frame stepping
+    # with a fresh state at each reset would produce: drop entries from older
+    # episodes, renumber the segment to 0, and (only if a reset happened in
+    # this call) restart positions at 1 from the reset frame.
+    final_seg = seg[:, -1:]
+    keep = seg_all == final_seg  # [B, W+T]
+    any_reset = jnp.any(reset, axis=1, keepdims=True)
+    first_pos = jnp.min(jnp.where(keep, pos_all, jnp.iinfo(jnp.int32).max), axis=1, keepdims=True)
+    pos_canon = jnp.where(any_reset, pos_all - first_pos + 1, pos_all)
+    pos_canon = jnp.where(keep, pos_canon, 0)
+    k_keep = jnp.where(keep[..., None, None], k_all, 0)
+    v_keep = jnp.where(keep[..., None, None], v_all, 0)
+    new_state = dict(
+        k=k_keep[:, -W:].astype(st['k'].dtype), v=v_keep[:, -W:].astype(st['v'].dtype),
+        seg=jnp.where(keep, 0, -1)[:, -W:], pos=pos_canon[:, -W:],
+        cur_seg=jnp.zeros_like(seg[:, -1]), cur_pos=pos_canon[:, -1])
+    return y, new_state
+
+  def step(self, inputs: Array, prev_state):
+    y, new_state = self.unroll(
+        inputs[None], jnp.zeros((1,) + inputs.shape[:1], bool), prev_state)
+    return y[0], new_state
+
+
+class MemoryAttention(BuildableNetwork[Array, Array]):
+  """Attention over a match-long cache of strided memory tokens.
+
+  Every `stride`-th frame of an episode (counting from its first frame) is a
+  memory token; the recurrent state holds the K/V of the most recent `slots`
+  tokens of the current episode (Transformer-XL style: cached entries are
+  constants for the gradient, so the token writer is trained only by reads
+  within the same unroll).  Each frame attends to the tokens at or before it
+  plus to itself, so the softmax is never empty.  At stride 30 and 480 slots the
+  cache spans 4 minutes at 60 Hz for about 2 MB per env per layer (bf16).
+  """
+
+  @classmethod
+  def name(cls) -> str:
+    return 'memattn'
+
+  @classmethod
+  def default_config(cls) -> dict[str, tp.Any]:
+    return dict(hidden_size=128, num_heads=2, stride=30, slots=480)
+
+  def __init__(
+      self, rngs: nnx.Rngs, input_size: int, hidden_size: int,
+      num_heads: int = 2, stride: int = 30, slots: int = 480,
+      remat: bool = False,
+  ):
+    del remat
+    self._output_size = hidden_size
+    self.num_heads = num_heads
+    self.head_dim = hidden_size // num_heads
+    if self.head_dim * num_heads != hidden_size or self.head_dim % 2:
+      raise ValueError('hidden_size must be num_heads * even head_dim')
+    self.stride = stride
+    self.slots = slots
+    self.norm = nnx.LayerNorm(input_size, rngs=rngs)
+    self.qkv = nnx.Linear(input_size, 3 * hidden_size, use_bias=False, rngs=rngs)
+    self.out_proj = nnx.Linear(hidden_size, hidden_size, use_bias=False, rngs=rngs)
+
+  @property
+  def output_size(self) -> int:
+    return self._output_size
+
+  def initial_state(self, batch_size: Shape, rngs: nnx.Rngs):
+    del rngs
+    shape = (batch_size,) if isinstance(batch_size, int) else tuple(batch_size)
+    M, H, D = self.slots, self.num_heads, self.head_dim
+    dt = jax_utils.module_dtype(self)
+    return dict(
+        k=jnp.zeros(shape + (M, H, D), dt),
+        v=jnp.zeros(shape + (M, H, D), dt),
+        seg=jnp.full(shape + (M,), -1, jnp.int32),  # -1 marks an empty slot
+        pos=jnp.zeros(shape + (M,), jnp.int32),
+        cur_seg=jnp.zeros(shape, jnp.int32),
+        # position (1-based, within the episode) of the most recent frame.
+        cur_pos=jnp.zeros(shape, jnp.int32),
+    )
+
+  _qkv = WindowAttention._qkv
+  _attend = WindowAttention._attend
+
+  def unroll(self, inputs: Array, reset: Array, initial_state):
+    st = initial_state
+    dtype = inputs.dtype
+    x = jnp.swapaxes(inputs, 0, 1)  # [B, T, D]
+    reset = jnp.swapaxes(reset, 0, 1)
+    B, T, _ = x.shape
+    M = self.slots
+    t_idx = jnp.arange(T)[None]
+    last_reset = jax.lax.cummax(jnp.where(reset, t_idx, -1), axis=1)
+    pos = jnp.where(last_reset >= 0, t_idx - last_reset + 1,
+                    st['cur_pos'][:, None] + t_idx + 1)  # [B, T], 1-based
+    seg = st['cur_seg'][:, None] + jnp.cumsum(reset.astype(jnp.int32), axis=1)
+    is_mem = (pos - 1) % self.stride == 0
+    q, k, v = self._qkv(x)
+    k_all = jnp.concatenate([st['k'].astype(dtype), k], axis=1)
+    v_all = jnp.concatenate([st['v'].astype(dtype), v], axis=1)
+    seg_all = jnp.concatenate([st['seg'], seg], axis=1)
+    pos_all = jnp.concatenate([st['pos'], pos], axis=1)
+    mem_all = jnp.concatenate([jnp.ones((B, M), bool), is_mem], axis=1)
+    same = seg_all[:, None, :] == seg[:, :, None]
+    causal = pos_all[:, None, :] <= pos[:, :, None]
+    self_key = jnp.concatenate(
+        [jnp.zeros((T, M), bool), jnp.eye(T, dtype=bool)], axis=1)[None]
+    mask = same & ((causal & mem_all[:, None, :]) | self_key)
+    out = self._attend(_rope(q, pos), _rope(k_all, pos_all), v_all, mask)
+    y = jnp.swapaxes(self.out_proj(out), 0, 1)
+    # New cache: the most recent M memory tokens of the final segment, most
+    # recent first (a canonical order, so chunked and stepped states agree).
+    keep = (seg_all == seg[:, -1:]) & mem_all
+    order = jnp.argsort(-jnp.where(keep, pos_all, -1), axis=1)[:, :M]
+    def take(a):
+      idx = order.reshape(order.shape + (1,) * (a.ndim - 2))
+      return jnp.take_along_axis(a, idx, axis=1)
+    kept = take(keep)
+    k_new = jnp.where(kept[..., None, None], take(k_all), 0)
+    v_new = jnp.where(kept[..., None, None], take(v_all), 0)
+    new_state = dict(
+        k=k_new.astype(st['k'].dtype), v=v_new.astype(st['v'].dtype),
+        seg=jnp.where(kept, 0, -1), pos=jnp.where(kept, take(pos_all), 0),
+        cur_seg=jnp.zeros_like(seg[:, -1]), cur_pos=pos[:, -1])
+    return y, new_state
+
+  def step(self, inputs: Array, prev_state):
+    y, new_state = self.unroll(
+        inputs[None], jnp.zeros((1,) + inputs.shape[:1], bool), prev_state)
+    return y[0], new_state
+
+
 # Factory functions for network construction
 
 _simple_networks: list[type[BuildableNetwork[Array, Array]]] = [
-    MLP, LSTM, GRU, TransformerLike,
+    MLP, LSTM, GRU, TransformerLike, Mamba2, Mamba3, GatedDeltaNet, WindowAttention,
+    MemoryAttention,
 ]
 SIMPLE_CONSTRUCTORS = {
     cls.name(): cls for cls in _simple_networks
@@ -1527,6 +2914,9 @@ SIMPLE_CONSTRUCTORS = {
 
 DEFAULT_CONFIG: dict[str, Any] = dict(
     name='mlp',
+    motion_features=False,
+    matchup_adapter_rank=0,
+    matchup_adapter_characters=(),
     **{name: cls.default_config() for name, cls in SIMPLE_CONSTRUCTORS.items()},
 )
 
@@ -1631,14 +3021,19 @@ def build_embed_network(
       embed_action=embed_action,
   )
 
+  motion = network_config.get('motion_features', False)
   network = construct_network(
       rngs=rngs,
-      input_size=embed_module.output_size,
+      input_size=embed_module.output_size + (MotionEmbedNetwork.num_features if motion else 0),
       **network_config,
   )
 
-  return SimpleEmbedNetwork(
+  wrapper = MotionEmbedNetwork if motion else SimpleEmbedNetwork
+  rank = network_config.get('matchup_adapter_rank', 0)
+  adapter = MatchupAdapter(network.output_size, rank, network_config['matchup_adapter_characters'], rngs) if rank else None
+  return wrapper(
       embed_module=embed_module,
       network=network,
       remat=remat,
+      matchup_adapter=adapter,
   )
