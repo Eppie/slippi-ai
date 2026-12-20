@@ -34,12 +34,30 @@ class PPOConfig:
   epsilon: float = 1e-2
   beta: float = 0
   max_mean_actor_kl: float = 1e-4
+  # Trajectories (from each PPO batch) used by the post-update eval pass,
+  # which measures the KL metrics checked by check_actor_kl; 0 means all.
+  # A subset estimates the same means for a fraction of a forward pass.
+  eval_batch_size: int = 0
+  # Spread a diagnostic subset across both ports and opponent categories.
+  eval_uniform: bool = False
+  # Optimizer updates per epoch, each on its own slice of the batch.
+  num_minibatches: int = 1
+  # Restore policy AND Adam state when a candidate update exceeds the KL
+  # limit. The critic may retain its valid update from the same rollout.
+  rollback_on_kl: bool = False
+  # Exclude advantages from a new game when the policy chose the action
+  # before the reset. Historical delay experiments used the unmasked shift.
+  mask_cross_episode_advantages: bool = False
 
 _DEFAULT_FP16_POLICY_LOSS_SCALE = 1024
 
 @dataclasses.dataclass
 class LearnerConfig:
   learning_rate: float = 1e-4
+  value_learning_rate: float = 0.  # zero follows the policy learning rate
+  # Zero preserves the original optimizer. A positive value bounds the
+  # accumulated policy gradient before Adam (not each GPU microbatch).
+  max_grad_norm: float = 0.
   policy_gradient_weight: float = 1
   kl_teacher_weight: float = 1e-1
   reverse_kl_teacher_weight: float = 0
@@ -56,6 +74,9 @@ class LearnerConfig:
   reward: reward_lib.RewardConfig = field(reward_lib.RewardConfig.default)
   ppo: PPOConfig = field(PPOConfig)
   fused: bool = False
+  # Full per-epoch arrays and gradient diagnostics are only needed by detailed
+  # experiment logging. The compact path retains post-update KL and value UEV.
+  full_metrics: bool = True
 
   optimizer_burnin_epochs: int = 1
   value_burnin_epochs: int = 1
@@ -187,6 +208,7 @@ class FrameSkipConverter(tp.Generic[ControllerType]):
   def convert(
       self,
       trajectory: evaluators.Trajectory[Rank2, ControllerType, RecurrentState],
+      *, per_frame_rewards=None,
   ) -> FrameSkipTrajectory[ControllerType]:
     frame_skip = self.frame_skip
     delay = self.skip_delay * frame_skip
@@ -215,7 +237,10 @@ class FrameSkipConverter(tp.Generic[ControllerType]):
     is_resetting = is_resetting.reshape(
         (-1, frame_skip, *self.batch_shape)).any(axis=1)
 
-    rewards = reward_lib.compute_rewards(trajectory.states, **self._reward_kwargs)
+    rewards = (reward_lib.compute_rewards(trajectory.states, **self._reward_kwargs)
+               if per_frame_rewards is None else per_frame_rewards)
+    if rewards.shape != trajectory.is_resetting[1:].shape:
+      raise ValueError('Per-frame rewards and rollout transitions must align')
     # Don't reward transitions across game boundaries.
     rewards = np.where(trajectory.is_resetting[1:], 0.0, rewards)
     rewards = rewards.reshape((-1, frame_skip, *self.batch_shape))
@@ -362,6 +387,17 @@ def from_so_frames(frames: Frames[Rank2, SampleOutputs[ControllerType]]) -> Fram
       reward=frames.reward,
   )
 
+def _align_policy_advantages(advantages, is_resetting, skip_delay, mask_cross_episode):
+  """Align the action decision at t with the value advantage at t + delay."""
+  shifted = advantages[skip_delay:]
+  if skip_delay and mask_cross_episode:
+    # Reset flags belong to states [0, T]. Advantages belong to states [0, T).
+    # A terminal reward is valid when both states are in the ending game.
+    episodes = jnp.cumsum(is_resetting[:-1], axis=0, dtype=jnp.int32)
+    shifted = jnp.where(episodes[:-skip_delay] == episodes[skip_delay:], shifted, 0)
+  return jax.lax.stop_gradient(shifted)
+
+
 def warmup_schedule(burnin_steps: int, base_value: float):
   burnin = optax.constant_schedule(0)
   normal = optax.constant_schedule(base_value)
@@ -383,6 +419,28 @@ _ADVANTAGES_AXIS = 1
 _TRAJECTORY_AXES = FrameSkipTrajectory.batch_dims()
 
 
+def _slice_trajectories(
+    start: int,
+    n: int,
+    advantages: list[jax.Array],
+    teacher_logits: list[tp.Any],
+    trajectories: list[tp.Any],
+    stride: int = 1,
+):
+  """Select n trajectories, optionally striding across the full batch."""
+  take = lambda axis: lambda x: jax.lax.slice_in_dim(
+      x, start, start + n * stride, stride=stride, axis=axis)
+  advantages = [jax.tree.map(take(_ADVANTAGES_AXIS), a) for a in advantages]
+  teacher_logits = [
+      jax.tree.map(take(_TEACHER_LOGITS_AXIS), l) for l in teacher_logits]
+  trajectories = [
+      utils.map_nt(
+          lambda axis, sub: jax.tree.map(take(axis), sub),
+          _TRAJECTORY_AXES, t)
+      for t in trajectories]
+  return advantages, teacher_logits, trajectories
+
+
 def batch_fs(xs: list[T], axis: int = 1) -> T:
   return utils.map_nt(lambda *xs: jnp.stack(xs, axis=axis), *xs)
 
@@ -400,6 +458,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
   ) -> None:
     self._config = config
     self._device = device
+    if config.ppo.rollback_on_kl and config.fused:
+      raise ValueError('rollback_on_kl requires fused=False')
     self.policy = policy
     self.teacher = teacher
     self.value_function = value_function
@@ -429,7 +489,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         wrt=nnx.Param)
     self.value_optimizer = nnx.Optimizer(
         self.value_function,
-        optax.adam(config.learning_rate),
+        optax.adam(config.value_learning_rate or config.learning_rate),
         wrt=nnx.Param)
 
     self.discount = rl_lib.discount_from_halflife(
@@ -627,7 +687,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     keep = lambda t: t[:num_valid + 1]
 
     # Advantages [0, T) -> [Ds, T).
-    advantages = jax.lax.stop_gradient(advantages[skip_delay:])
+    advantages = _align_policy_advantages(
+        advantages, trajectory.is_resetting, skip_delay, self._config.ppo.mask_cross_episode_advantages)
 
     # Teacher outputs for states [0, T) -> [0, T').
     # Note: no stop_gradient needed since teacher has no trainable variables.
@@ -744,26 +805,34 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
           batched_logits,
           batched_trajectories)
 
-      grads_dict = nnx.to_pure_dict(grads)
-      grad_norms = jax.tree.map(jnp.linalg.norm, grads_dict)
-      max_grad_norm = jax.tree.reduce(jnp.maximum, grad_norms)
+      if self._config.max_grad_norm > 0:
+        norm = optax.global_norm(grads)
+        scale = jnp.minimum(1., self._config.max_grad_norm / (norm + 1e-8))
+        grads = jax.tree.map(lambda g: g * scale, grads)
 
-      grad_abs = jax.tree.map(jnp.abs, grads_dict)
-      ps = np.linspace(10, 100, num=10)
-      grad_percentiles = jax.tree.map(
-        lambda x: jnp.percentile(x, ps), grad_abs)
-      grad_percentiles = jax.tree.leaves(grad_percentiles)
-      grad_percentiles = jnp.stack(grad_percentiles, axis=1)
-      gmean_grad_percentiles = jnp.exp(jnp.log(grad_percentiles + 1e-9).mean(axis=1))
-      grad_percentiles = jnp.unstack(gmean_grad_percentiles)
+      if self._config.full_metrics:
+        grads_dict = nnx.to_pure_dict(grads)
+        grad_norms = jax.tree.map(jnp.linalg.norm, grads_dict)
+        max_grad_norm = jax.tree.reduce(jnp.maximum, grad_norms)
 
-      metrics['grads'] = dict(
-          norms=grad_norms,
-          percentiles=dict(zip(ps, grad_percentiles)),
-          max_norm=max_grad_norm,
-      )
+        grad_abs = jax.tree.map(jnp.abs, grads_dict)
+        ps = np.linspace(10, 100, num=10)
+        grad_percentiles = jax.tree.map(
+          lambda x: jnp.percentile(x, ps), grad_abs)
+        grad_percentiles = jax.tree.leaves(grad_percentiles)
+        grad_percentiles = jnp.stack(grad_percentiles, axis=1)
+        gmean_grad_percentiles = jnp.exp(jnp.log(grad_percentiles + 1e-9).mean(axis=1))
+        grad_percentiles = jnp.unstack(gmean_grad_percentiles)
+
+        metrics['grads'] = dict(
+            norms=grad_norms,
+            percentiles=dict(zip(ps, grad_percentiles)),
+            max_norm=max_grad_norm,
+        )
 
       self.policy_optimizer.update(self.policy, grads)
+      if not self._config.full_metrics:
+        return {'grad_global_norm': norm} if self._config.max_grad_norm > 0 else {}
     else:
       run_ppo = jax_utils.microbatch_module(
           jax_utils.no_loss(ppo_loss),
@@ -775,7 +844,50 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         mean=jnp.mean(actor_kl),
         max=jnp.max(actor_kl),
     )
+    if not self._config.full_metrics:
+      return dict(actor_kl=metrics['actor_kl'],
+                  teacher_kl=jnp.mean(metrics['teacher_kl']),
+                  **({'entropy': jnp.mean(metrics['entropy'])} if 'entropy' in metrics else {}))
     return metrics
+
+  def _checkpoint_policy_update(self):
+    # These must be independent device buffers: ppo_epoch donates the live
+    # module state. Keeping references to it would leave an invalid snapshot.
+    return tuple(jax.tree.map(jnp.copy, jax_utils.get_module_state(module, to_numpy=False))
+                 for module in (self.policy, self.policy_optimizer))
+
+  def _guard_policy_update(self, ppo_epoch, full_inputs, eval_inputs, final_metrics, checkpoint):
+    attempted = final_metrics['actor_kl']['mean']
+    guard = dict(reverted=False, attempted_actor_kl=attempted, kl_full_batch_check=False)
+    if checkpoint is None:
+      return final_metrics, guard
+    limit = self._config.ppo.max_mean_actor_kl
+    invalid = lambda value: not np.isfinite(float(value)) or float(value) > limit
+    if not invalid(attempted):
+      return final_metrics, guard
+
+    # A diagnostic subset is an estimate. Confirm an apparent violation on
+    # the full rollout before rejecting an otherwise valid update.
+    if eval_inputs is not full_inputs:
+      final_metrics = ppo_epoch(*full_inputs, train=False)
+      attempted = final_metrics['actor_kl']['mean']
+      guard.update(attempted_actor_kl=attempted, kl_full_batch_check=True)
+      if not invalid(attempted):
+        logging.info('Full-batch KL %.6g is within limit %.6g; accepting update',
+                     float(attempted), limit)
+        return final_metrics, guard
+
+    for module, saved in zip((self.policy, self.policy_optimizer), checkpoint):
+      jax_utils.set_module_state(module, saved)
+    # Measure the restored model; never fabricate a passing KL. A pre-existing
+    # actor/learner mismatch will still fail check_actor_kl and require repair.
+    final_metrics = ppo_epoch(*full_inputs, train=False)
+    guard['reverted'] = True
+    logging.warning(
+        'Rejected PPO update: mean actor KL %.6g exceeds %.6g or is nonfinite; '
+        'restored policy and Adam state, restored KL %.6g',
+        float(attempted), limit, float(final_metrics['actor_kl']['mean']))
+    return final_metrics, guard
 
   def _ppo(
       self,
@@ -807,19 +919,23 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     start = time.perf_counter()
     teacher_state = initial_state.teacher
     teacher_logits: list[ControllerType] = []
-    for trajectory in trajectories:
-      logits, teacher_state = unroll_teacher(trajectory, teacher_state)
-      teacher_logits.append(logits)
+    with jax.profiler.TraceAnnotation('rl/teacher'):
+      for trajectory in trajectories:
+        logits, teacher_state = unroll_teacher(trajectory, teacher_state)
+        teacher_logits.append(logits)
     timings['teacher'] = time.perf_counter() - start
 
     start = time.perf_counter()
     value_state = initial_state.value_function
     advantages: list[Advantage] = []
     value_metrics_list: list[Metrics] = []
-    for trajectory in trajectories:
-      metrics, value_state, advantage = train_vf(trajectory, value_state)
-      advantages.append(advantage)
-      value_metrics_list.append(metrics)
+    with jax.profiler.TraceAnnotation('rl/value'):
+      for trajectory in trajectories:
+        metrics, value_state, advantage = train_vf(trajectory, value_state)
+        advantages.append(advantage)
+        if not self._config.full_metrics:
+          metrics = dict(uev=metrics['uev'])
+        value_metrics_list.append(metrics)
 
     # Collect value function metrics. Keep them on device so we don't block
     # dispatch of the PPO epochs below.
@@ -828,22 +944,44 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
 
     timings['vf'] = time.perf_counter() - start
 
-    # Checkpoint policy state for potential reverting.
-    # checkpoint = jax_utils.get_module_state(self.policy)
+    checkpoint = (self._checkpoint_policy_update()
+                  if self._config.ppo.rollback_on_kl and num_epochs else None)
 
     ppo_epoch = self.jit_ppo_epoch if jit else self.ppo_epoch
 
-    # PPO epochs with gradient updates.
+    # PPO epochs with gradient updates, one per minibatch (a slice of the
+    # batch) per epoch.
+    batch_size = advantages[0].shape[_ADVANTAGES_AXIS]
+    num_minibatches = self._config.ppo.num_minibatches
+    if batch_size % num_minibatches:
+      raise ValueError(
+          f'num_minibatches={num_minibatches} must divide the batch size '
+          f'{batch_size}.')
+    minibatch_size = batch_size // num_minibatches
     per_epoch_metrics = []
     for i in range(num_epochs):
       start = time.perf_counter()
-      epoch_metrics = ppo_epoch(advantages, teacher_logits, trajectories, train=True)
-      per_epoch_metrics.append(epoch_metrics)
+      for j in range(num_minibatches):
+        inputs = (advantages, teacher_logits, trajectories)
+        if num_minibatches > 1:
+          inputs = _slice_trajectories(
+              j * minibatch_size, minibatch_size, *inputs)
+        with jax.profiler.TraceAnnotation(
+            'rl/ppo_epoch', epoch=i, minibatch=j):
+          per_epoch_metrics.append(ppo_epoch(*inputs, train=True))
       timings[f'ppo_{i}'] = time.perf_counter() - start
 
     # Final eval epoch (no gradient update) to measure post-update KL.
+    full_inputs = eval_inputs = (advantages, teacher_logits, trajectories)
+    eval_size = self._config.ppo.eval_batch_size
+    if eval_size and eval_size < advantages[0].shape[_ADVANTAGES_AXIS]:
+      stride = batch_size // eval_size if self._config.ppo.eval_uniform else 1
+      eval_inputs = _slice_trajectories(0, eval_size, *eval_inputs, stride=stride)
     start = time.perf_counter()
-    final_metrics = ppo_epoch(advantages, teacher_logits, trajectories, train=False)
+    with jax.profiler.TraceAnnotation('rl/post_update_eval'):
+      final_metrics = ppo_epoch(*eval_inputs, train=False)
+      final_metrics, guard = self._guard_policy_update(
+          ppo_epoch, full_inputs, eval_inputs, final_metrics, checkpoint)
     per_epoch_metrics.append(final_metrics)
     timings[f'ppo_eval'] = time.perf_counter() - start
 
@@ -851,7 +989,13 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         ppo_step={str(i): m for i, m in enumerate(per_epoch_metrics)},
         post_update=final_metrics,
         value=value_metrics,
+        **guard,
     )
+    advantage_mean = jnp.mean(jnp.stack([jnp.mean(a) for a in advantages]))
+    advantage_square = jnp.mean(jnp.stack([jnp.mean(jnp.square(a)) for a in advantages]))
+    metrics['advantages'] = dict(mean=advantage_mean,
+        std=jnp.sqrt(jnp.maximum(0., advantage_square - advantage_mean ** 2)),
+        abs_max=jnp.max(jnp.stack([jnp.max(jnp.abs(a)) for a in advantages])))
 
     if jit:
       metrics['timing'] = timings
@@ -897,7 +1041,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       final_state, metrics = self._ppo(
           trajectories, initial_state, num_epochs, jit=jit)
 
-    metrics['reverted'] = False
+    metrics.setdefault('reverted', False)
 
     return final_state, metrics
 
@@ -907,9 +1051,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     Blocks on this learner's device; when running multiple learners, call
     this only after all of them have dispatched their updates via `ppo`.
     """
-    # TODO: implement state reversion instead of raising
     final_actor_kl = np.asarray(metrics['post_update']['actor_kl']['mean'])
-    if final_actor_kl > self._config.ppo.max_mean_actor_kl:
+    if not np.isfinite(final_actor_kl) or final_actor_kl > self._config.ppo.max_mean_actor_kl:
       raise ValueError(
           f"Mean actor KL after PPO update is too high: {final_actor_kl}")
 
