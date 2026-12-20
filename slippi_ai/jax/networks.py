@@ -1755,7 +1755,39 @@ def _conv_carry(x_pad: Array, seg_pad: Array, seg: Array, T: int, d_conv: int) -
   return jnp.where(same[..., None], last, 0)
 
 
-class Mamba2(BuildableNetwork[Array, Array]):
+class _BatchedCore(BuildableNetwork[Array, Array]):
+  """Run single-batch kernels with the network API's arbitrary batch shape."""
+
+  def step(self, inputs, prev_state):
+    return self._run(inputs, prev_state, None)
+
+  def unroll(self, inputs, reset, initial_state):
+    if inputs.shape[0] == 0:
+      return jnp.empty((*inputs.shape[:-1], self.output_size), inputs.dtype), initial_state
+    return self._run(inputs, initial_state, reset)
+
+  def _run(self, inputs, state, reset):
+    time_dims = () if reset is None else inputs.shape[:1]
+    batch = inputs.shape[len(time_dims):-1]
+    if len(batch) != 1:
+      # State leaves start with the batch axes, including scalar positions
+      # and segment counters in the attention caches.
+      size = math.prod(batch)
+      inputs = inputs.reshape(*time_dims, size, inputs.shape[-1])
+      state = jax.tree.map(lambda x: x.reshape(size, *x.shape[len(batch):]), state)
+      if reset is not None:
+        reset = reset.reshape(*time_dims, size)
+    if reset is None:
+      outputs, state = self._step(inputs, state)
+    else:
+      outputs, state = self._unroll(inputs, reset, state)
+    if len(batch) != 1:
+      outputs = outputs.reshape(*time_dims, *batch, outputs.shape[-1])
+      state = jax.tree.map(lambda x: x.reshape(batch + x.shape[1:]), state)
+    return outputs, state
+
+
+class Mamba2(_BatchedCore):
   """Mamba-2 mixer (Dao & Gu 2024), ngroups=1, gated RMSNorm, causal conv."""
 
   @classmethod
@@ -1828,7 +1860,7 @@ class Mamba2(BuildableNetwork[Array, Array]):
     A = -jnp.exp(self.A_log[...].astype(jnp.float32))
     return dt, dt * A
 
-  def step(self, inputs: Array, prev_state):
+  def _step(self, inputs: Array, prev_state):
     ssm, conv_state = prev_state
     dtype = inputs.dtype
     z, xBC, dt_raw = self._split(inputs)
@@ -1845,7 +1877,7 @@ class Mamba2(BuildableNetwork[Array, Array]):
     sd = self._state_dtype()
     return self._finish(Y, xs, z), (ssm.astype(sd), window[:, 1:].astype(sd))
 
-  def unroll(self, inputs: Array, reset: Array, initial_state):
+  def _unroll(self, inputs: Array, reset: Array, initial_state):
     ssm, conv_state = initial_state
     dtype = inputs.dtype
     T = inputs.shape[0]
@@ -1903,7 +1935,7 @@ def _rms_normalize(x: Array, eps: float = 1e-6) -> Array:
   return xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
 
 
-class Mamba3(BuildableNetwork[Array, Array]):
+class Mamba3(_BatchedCore):
   """Mamba-3 mixer (arXiv 2603.15569), SISO variant.
 
   Relative to Mamba2: no short conv; B/C are RMS-normalized with per-head
@@ -2004,7 +2036,7 @@ class Mamba3(BuildableNetwork[Array, Array]):
     y = Y.reshape(Y.shape[:-2] + (self.d_inner,))
     return self.out_proj(self.norm(y * jax.nn.silu(z)))
 
-  def step(self, inputs: Array, prev_state):
+  def _step(self, inputs: Array, prev_state):
     f32 = jnp.float32
     h = prev_state['h'].astype(f32)
     x_last = prev_state['x_last'].astype(f32)
@@ -2020,7 +2052,7 @@ class Mamba3(BuildableNetwork[Array, Array]):
     state = dict(h=h.astype(sd), x_last=xs.astype(sd), B_last=Bm.astype(sd))
     return self._finish(Y, xs, z), state
 
-  def unroll(self, inputs: Array, reset: Array, initial_state):
+  def _unroll(self, inputs: Array, reset: Array, initial_state):
     f32 = jnp.float32
     dtype = inputs.dtype
     T = inputs.shape[0]
@@ -2145,7 +2177,7 @@ def _gdn_core():
   return gated_delta_rule_chunked
 
 
-class GatedDeltaNet(BuildableNetwork[Array, Array]):
+class GatedDeltaNet(_BatchedCore):
   """Gated DeltaNet layer (Yang, Kautz & Hatamizadeh 2024)."""
 
   @classmethod
@@ -2231,7 +2263,7 @@ class GatedDeltaNet(BuildableNetwork[Array, Array]):
     o = o.reshape(o.shape[:-2] + (self.nheads * self.v_dim,)).astype(z.dtype)
     return self.out_proj(self.norm(o * jax.nn.silu(z)))
 
-  def step(self, inputs: Array, prev_state):
+  def _step(self, inputs: Array, prev_state):
     S, conv_state = prev_state
     dtype = inputs.dtype
     qkv, z, a_raw, b_raw = self._split(inputs)
@@ -2248,7 +2280,7 @@ class GatedDeltaNet(BuildableNetwork[Array, Array]):
     sd = self._state_dtype()
     return self._finish(o, z), (S.astype(sd), window[:, 1:].astype(sd))
 
-  def unroll(self, inputs: Array, reset: Array, initial_state):
+  def _unroll(self, inputs: Array, reset: Array, initial_state):
     S, conv_state = initial_state
     dtype = inputs.dtype
     T = inputs.shape[0]
@@ -2395,7 +2427,7 @@ def _rms_gate(o: Array, weight: Array, gate: Array, eps: float = 1e-5) -> Array:
   return o32.astype(gate.dtype) * weight.astype(gate.dtype) * gate
 
 
-class GatedDeltaNet2(BuildableNetwork[Array, Array]):
+class GatedDeltaNet2(_BatchedCore):
   """Gated DeltaNet-2 layer (Hatamizadeh, Choi & Kautz 2026, arXiv 2605.22791).
 
     S_t = (I - k_t (b_t * k_t)^T) Diag(alpha_t) S_{t-1} + k_t (w_t * v_t)^T
@@ -2488,7 +2520,7 @@ class GatedDeltaNet2(BuildableNetwork[Array, Array]):
     y = _rms_gate(o, self.norm_w[...], gate)
     return self.out_proj(y.reshape(y.shape[:-2] + (self.nheads * self.v_dim,)))
 
-  def step(self, inputs: Array, prev_state):
+  def _step(self, inputs: Array, prev_state):
     S, conv_state = prev_state
     dtype = inputs.dtype
     f32 = jnp.float32
@@ -2502,7 +2534,7 @@ class GatedDeltaNet2(BuildableNetwork[Array, Array]):
     sd = self._state_dtype()
     return self._finish(o.astype(dtype), gate_lo), (S.astype(sd), window[:, 1:].astype(sd))
 
-  def unroll(self, inputs: Array, reset: Array, initial_state):
+  def _unroll(self, inputs: Array, reset: Array, initial_state):
     S, conv_state = initial_state
     dtype = inputs.dtype
     f32 = jnp.float32
@@ -2522,7 +2554,7 @@ class GatedDeltaNet2(BuildableNetwork[Array, Array]):
     return y, (S.astype(sd), new_conv_state.astype(sd))
 
 
-class GatedSlotAttention2(BuildableNetwork[Array, Array]):
+class GatedSlotAttention2(_BatchedCore):
   """Gated Slot Attention-2 layer (Li et al. 2026, arXiv 2610.02816).
 
   Two Gated Delta Rule-2 memories per head share a slot vector s_t in R^M (the
@@ -2631,7 +2663,7 @@ class GatedSlotAttention2(BuildableNetwork[Array, Array]):
     y = _rms_gate(o, self.norm_w[...], gate)
     return self.out_proj(y.reshape(y.shape[:-2] + (self.nheads * self.v_dim,)))
 
-  def step(self, inputs: Array, prev_state):
+  def _step(self, inputs: Array, prev_state):
     S1, S2, conv_state = prev_state
     dtype = inputs.dtype
     f32 = jnp.float32
@@ -2648,7 +2680,7 @@ class GatedSlotAttention2(BuildableNetwork[Array, Array]):
     return self._finish(o.astype(dtype), gate_lo), (
         S1.astype(sd), S2.astype(sd), window[:, 1:].astype(sd))
 
-  def unroll(self, inputs: Array, reset: Array, initial_state):
+  def _unroll(self, inputs: Array, reset: Array, initial_state):
     S1, S2, conv_state = initial_state
     dtype = inputs.dtype
     f32 = jnp.float32
@@ -2685,7 +2717,7 @@ def _rope(x: Array, pos: Array) -> Array:
   return out.reshape(x.shape)
 
 
-class WindowAttention(BuildableNetwork[Array, Array]):
+class WindowAttention(_BatchedCore):
   """Causal multi-head attention over a sliding window of recent frames.
 
   The recurrent state is a KV cache of the last `window` frames (plus their
@@ -2751,7 +2783,7 @@ class WindowAttention(BuildableNetwork[Array, Array]):
     out = jnp.einsum('bhqk,bkhd->bqhd', probs, v)
     return out.reshape(out.shape[:-2] + (self.num_heads * self.head_dim,))
 
-  def unroll(self, inputs: Array, reset: Array, initial_state):
+  def _unroll(self, inputs: Array, reset: Array, initial_state):
     st = initial_state
     dtype = inputs.dtype
     x = jnp.swapaxes(inputs, 0, 1)  # [B, T, D]
@@ -2789,13 +2821,13 @@ class WindowAttention(BuildableNetwork[Array, Array]):
         cur_seg=jnp.zeros_like(seg[:, -1]), cur_pos=pos_canon[:, -1])
     return y, new_state
 
-  def step(self, inputs: Array, prev_state):
+  def _step(self, inputs: Array, prev_state):
     y, new_state = self.unroll(
         inputs[None], jnp.zeros((1,) + inputs.shape[:1], bool), prev_state)
     return y[0], new_state
 
 
-class MemoryAttention(BuildableNetwork[Array, Array]):
+class MemoryAttention(_BatchedCore):
   """Attention over a match-long cache of strided memory tokens.
 
   Every `stride`-th frame of an episode (counting from its first frame) is a
@@ -2854,7 +2886,7 @@ class MemoryAttention(BuildableNetwork[Array, Array]):
   _qkv = WindowAttention._qkv
   _attend = WindowAttention._attend
 
-  def unroll(self, inputs: Array, reset: Array, initial_state):
+  def _unroll(self, inputs: Array, reset: Array, initial_state):
     st = initial_state
     dtype = inputs.dtype
     x = jnp.swapaxes(inputs, 0, 1)  # [B, T, D]
@@ -2896,7 +2928,7 @@ class MemoryAttention(BuildableNetwork[Array, Array]):
         cur_seg=jnp.zeros_like(seg[:, -1]), cur_pos=pos[:, -1])
     return y, new_state
 
-  def step(self, inputs: Array, prev_state):
+  def _step(self, inputs: Array, prev_state):
     y, new_state = self.unroll(
         inputs[None], jnp.zeros((1,) + inputs.shape[:1], bool), prev_state)
     return y[0], new_state
@@ -2905,8 +2937,8 @@ class MemoryAttention(BuildableNetwork[Array, Array]):
 # Factory functions for network construction
 
 _simple_networks: list[type[BuildableNetwork[Array, Array]]] = [
-    MLP, LSTM, GRU, TransformerLike, Mamba2, Mamba3, GatedDeltaNet, WindowAttention,
-    MemoryAttention,
+    MLP, LSTM, GRU, TransformerLike, Mamba2, Mamba3, GatedDeltaNet,
+    GatedDeltaNet2, GatedSlotAttention2, WindowAttention, MemoryAttention,
 ]
 SIMPLE_CONSTRUCTORS = {
     cls.name(): cls for cls in _simple_networks

@@ -1,3 +1,4 @@
+import functools
 import unittest
 from parameterized import parameterized
 
@@ -14,8 +15,12 @@ default_network_config = networks.default_config()
 def default_network(name: str, rngs: nnx.Rngs, input_size: int = 10) -> networks.Network:
   return networks.SIMPLE_CONSTRUCTORS[name](rngs=rngs, input_size=input_size, **default_network_config[name])
 
-def assert_tensors_close(t1: jnp.ndarray, t2: jnp.ndarray):
-  np.testing.assert_allclose(t1, t2, atol=1e-6)
+def comparison_for(name=None):
+  # Parallel prefix sums and chunked matrix products accumulate differently
+  # from a frame-by-frame float32 scan. Keep the original tolerance elsewhere.
+  chunked = ('mamba2', 'mamba3', 'gdn', 'gdn2', 'gsa2', 'attn', 'memattn')
+  atol = 1e-5 if name in chunked else 1e-6
+  return functools.partial(np.testing.assert_allclose, atol=atol)
 
 class NetworksTest(unittest.TestCase):
 
@@ -26,6 +31,7 @@ class NetworksTest(unittest.TestCase):
     batch_size = 1
     input_size = 10
     network = default_network(name, rngs, input_size)
+    assert_tensors_close = comparison_for(name)
     initial_state = network.initial_state(batch_size, rngs)
 
     for _ in range(5):
@@ -48,6 +54,7 @@ class NetworksTest(unittest.TestCase):
     batch_shape = (2, 3)
     input_size = 10
     network = default_network(name, rngs, input_size)
+    assert_tensors_close = comparison_for(name)
     initial_state = network.initial_state(batch_shape, rngs)
     inputs = rngs.normal((unroll_length, *batch_shape, input_size))
     reset = rngs.bernoulli(0.1, (unroll_length, *batch_shape))
@@ -65,6 +72,7 @@ class NetworksTest(unittest.TestCase):
     unroll_length = 8
     batch_size = 1
     inputs = network.dummy(shape=(unroll_length, batch_size))
+    assert_tensors_close = comparison_for()
 
     # def step_with_reset(step_and_reset, state):
     #   step_inputs, reset = step_and_reset
